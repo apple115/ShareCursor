@@ -7,6 +7,22 @@ All notable changes to ShareCursor are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-02
+
+### Fixed
+- **Edge ping-pong bounce-back** — added a 300ms cooldown after a pointer
+  returns home or a visitor leaves, and increased the entry inset from 2px to
+  8px so border jitter no longer bounces control back across screens.
+- **Smooth macOS mouse long-press & drag on Windows** — replaced per-pixel
+  `CGWarpMouseCursorPosition` calls with margin-based warping (only re-centring
+  when near screen edges) and integer-stepped sub-pixel accumulation.
+- **Infinite `Hello` / `config.toml` reload loop** — `record_peer_layout` now
+  skips no-op writes and updates the shared `cfg_mtime`, preventing peers from
+  re-broadcasting `Hello(refresh = true)` every 2 seconds.
+- **Session isolation & clean socket shutdown** — each accepted peer session
+  now gets its own `Control` instance, logs concrete `serve_bulk` errors, and
+  shuts down the TCP socket when `run_peer_input` exits.
+
 ## [0.6.2] - 2026-12-02
 
 ### Fixed
