@@ -6,9 +6,13 @@
 
 #![cfg(feature = "gui")]
 
+use std::time::{Duration, Instant};
+
 use eframe::egui;
 
 use crate::config::{Config, Machine};
+use crate::edge::{DesktopBounds, DisplayRect};
+use crate::status::{self, ConnState, RuntimeStatus};
 
 /// A memorable, auto-generated pairing code — the user never has to invent a
 /// passphrase. Strong enough for a LAN PSK (≥ 64 bits of entropy).
@@ -203,8 +207,8 @@ mod tests {
 pub fn run() -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([560.0, 640.0])
-            .with_min_inner_size([460.0, 560.0])
+            .with_inner_size([620.0, 740.0])
+            .with_min_inner_size([520.0, 620.0])
             .with_icon(std::sync::Arc::new(egui::IconData {
                 rgba: include_bytes!("tray_icon_64.rgba").to_vec(),
                 width: 64,
@@ -225,7 +229,7 @@ pub fn run() -> anyhow::Result<()> {
             let blue = egui::Color32::from_rgb(0x2b, 0x7a, 0xff);
             style.visuals.selection.bg_fill = blue;
             style.visuals.hyperlink_color = blue;
-            style.visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, blue);
+            style.visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, blue);
             cc.egui_ctx.set_style(style);
             Ok(Box::new(SettingsApp::new()))
         }),
@@ -253,16 +257,21 @@ impl Side {
 
 struct SettingsApp {
     psk: String,
+    saved_psk: String,
     port: String,
+    saved_port: String,
     this_name: String,
     other_name: String,
     server_host: String,
-    /// Show the passphrase in clear text (the "görüntüle" eye toggle).
+    /// Show the passphrase in clear text.
     show_psk: bool,
     /// The other machine has connected at least once (its real screen size is
     /// known) — the arrangement panel unlocks only then.
     peer_known: bool,
-    this_res: (u32, u32),
+    /// All physical displays attached to this machine (e.g. built-in + external).
+    this_displays: Vec<DisplayRect>,
+    /// Union bounding box covering `this_displays`.
+    this_bounds: DesktopBounds,
     other_w: String,
     other_h: String,
     /// Where the second monitor sits relative to the first.
@@ -271,17 +280,21 @@ struct SettingsApp {
     /// axis is snapped to the chosen side; the perpendicular axis is the offset.
     drag: egui::Vec2,
     /// Perpendicular offset in real pixels (the other screen's top/left relative
-    /// to this screen's), written to the config.
+    /// to this desktop's bounds), written to the config.
     offset: i32,
     /// Have we seeded `drag` from the saved offset yet?
     placed: bool,
+    /// Latest runtime status read from `status.toml`.
+    live_status: Option<RuntimeStatus>,
+    last_poll: Instant,
     status: String,
 }
 
 impl SettingsApp {
     fn new() -> Self {
         let cfg = Config::load(&Config::default_path()).ok();
-        let this_res = crate::emit::main_display_size().unwrap_or((1470, 956));
+        let this_displays = crate::emit::all_displays();
+        let this_bounds = DesktopBounds::from_displays(&this_displays);
 
         // Derive current arrangement from an existing config, if any.
         let (this_name, other_name, side, other_res, psk, port, server_host, offset) = match &cfg {
@@ -307,12 +320,10 @@ impl SettingsApp {
                         }
                     })
                     .unwrap_or(Side::Right);
-                let peer_known = c.machine(&other).and_then(|m| m.screen).is_some();
                 let other_res = c
                     .machine(&other)
                     .and_then(|m| m.screen)
                     .unwrap_or((1920, 1080));
-                let _ = peer_known;
                 (
                     this,
                     other,
@@ -336,13 +347,27 @@ impl SettingsApp {
             ),
         };
 
+        let live_status = status::load_fresh(15);
+        let peer_known = cfg
+            .as_ref()
+            .map(|c| {
+                c.machines
+                    .iter()
+                    .any(|m| m.name != c.name && m.screen.is_some())
+            })
+            .unwrap_or(false)
+            || live_status.as_ref().and_then(|s| s.peer_screen).is_some();
+
         Self {
+            saved_psk: psk.clone(),
             psk,
+            saved_port: port.clone(),
             port,
             this_name,
             other_name,
             server_host,
-            this_res,
+            this_displays,
+            this_bounds,
             other_w: other_res.0.to_string(),
             other_h: other_res.1.to_string(),
             side,
@@ -350,16 +375,34 @@ impl SettingsApp {
             offset,
             placed: false,
             show_psk: false,
-            peer_known: cfg
-                .as_ref()
-                .map(|c| {
-                    c.machines
-                        .iter()
-                        .any(|m| m.name != c.name && m.screen.is_some())
-                })
-                .unwrap_or(false),
+            peer_known,
+            live_status,
+            last_poll: Instant::now(),
             status: String::new(),
         }
+    }
+
+    fn refresh_live_status(&mut self) {
+        if self.last_poll.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.last_poll = Instant::now();
+        self.live_status = status::load_fresh(15);
+        if let Some(st) = &self.live_status {
+            if let Some((w, h)) = st.peer_screen {
+                if w > 0 && h > 0 {
+                    self.other_w = w.to_string();
+                    self.other_h = h.to_string();
+                    self.peer_known = true;
+                }
+            }
+        }
+    }
+
+    fn refresh_displays(&mut self) {
+        self.this_displays = crate::emit::all_displays();
+        self.this_bounds = DesktopBounds::from_displays(&self.this_displays);
+        self.placed = false;
     }
 
     fn build_config(&self) -> anyhow::Result<Config> {
@@ -400,126 +443,272 @@ impl SettingsApp {
         cfg.validate()?;
         Ok(cfg)
     }
+
+    fn status_banner(&self, ui: &mut egui::Ui) {
+        let (dot_col, bg_col, border_col, title, detail) = match &self.live_status {
+            Some(st) if st.state == ConnState::Connected => {
+                let extra = st
+                    .peer_screen
+                    .map(|(w, h)| format!("  ·  {w}×{h}"))
+                    .unwrap_or_default();
+                (
+                    egui::Color32::from_rgb(0x16, 0xa3, 0x4a),
+                    egui::Color32::from_rgb(0xec, 0xfd, 0xf5),
+                    egui::Color32::from_rgb(0x86, 0xef, 0xac),
+                    "Connected".to_string(),
+                    format!("{}{extra}", st.message),
+                )
+            }
+            Some(st) if st.state == ConnState::Error => (
+                egui::Color32::from_rgb(0xdc, 0x26, 0x26),
+                egui::Color32::from_rgb(0xfe, 0xf2, 0xf2),
+                egui::Color32::from_rgb(0xfc, 0xa5, 0xa5),
+                "Attention needed".to_string(),
+                st.message.clone(),
+            ),
+            Some(st) => (
+                egui::Color32::from_rgb(0xd9, 0x77, 0x06),
+                egui::Color32::from_rgb(0xff, 0xfb, 0xeb),
+                egui::Color32::from_rgb(0xfd, 0xe6, 0x8a),
+                "Searching for peer".to_string(),
+                st.message.clone(),
+            ),
+            None => (
+                egui::Color32::from_gray(140),
+                egui::Color32::from_gray(244),
+                egui::Color32::from_gray(215),
+                "Background app not running".to_string(),
+                "Open ShareCursor from the menu bar / system tray to connect.".to_string(),
+            ),
+        };
+
+        egui::Frame::none()
+            .fill(bg_col)
+            .stroke(egui::Stroke::new(1.0_f32, border_col))
+            .rounding(egui::Rounding::same(8.0_f32))
+            .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                    ui.painter().circle_filled(rect.center(), 5.0, dot_col);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(egui::RichText::new(title).strong().color(dot_col));
+                        ui.label(
+                            egui::RichText::new(detail)
+                                .size(12.0)
+                                .color(egui::Color32::from_gray(60)),
+                        );
+                    });
+                });
+            });
+    }
 }
 
 impl eframe::App for SettingsApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.refresh_live_status();
+        ctx.request_repaint_after(Duration::from_secs(1));
+
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("ShareCursor settings");
-            ui.add_space(6.0);
-
-            egui::Grid::new("fields").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-                ui.label("Pairing code");
+            egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.psk)
-                            .password(!self.show_psk)
-                            .desired_width(220.0),
+                    ui.heading("ShareCursor");
+                    ui.label(
+                        egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                            .size(12.0)
+                            .color(egui::Color32::from_gray(130)),
                     );
-                    let eye = if self.show_psk { "\u{1F441} hide" } else { "\u{1F441} view" };
-                    if ui.button(eye).clicked() {
-                        self.show_psk = !self.show_psk;
-                    }
-                    if ui.button("\u{21BB} new").clicked() {
-                        self.psk = generate_code();
-                    }
                 });
-                ui.end_row();
-                ui.label("Port");
-                ui.add(egui::TextEdit::singleline(&mut self.port).desired_width(100.0));
-                ui.end_row();
-                ui.label("This machine name");
-                ui.text_edit_singleline(&mut self.this_name);
-                ui.end_row();
-                ui.label("Other machine name");
-                ui.text_edit_singleline(&mut self.other_name);
-                ui.end_row();
-                ui.label("Server host (client only)");
-                ui.add(egui::TextEdit::singleline(&mut self.server_host).hint_text("blank = auto-discover"));
-                ui.end_row();
-                // Resolutions are never typed by hand: this machine is detected
-                // live, and the other machine reports its size on connect (like
-                // Deskflow's DINF). Shown read-only so they can't drift.
-                ui.label("This screen");
-                ui.label(format!("{} × {}  · auto-detected", self.this_res.0, self.this_res.1));
-                ui.end_row();
-                ui.label("Other screen");
-                ui.label(format!(
-                    "{} × {}  · reported on connect",
-                    self.other_w.trim(),
-                    self.other_h.trim()
-                ));
-                ui.end_row();
-            });
-
-            ui.add_space(10.0);
-            if self.peer_known {
-                ui.label("Arrange the screens — drag the second monitor to where it sits:");
-                self.arrangement(ui);
-                ui.label(
-                    egui::RichText::new(
-                        "Changes apply live — no restart needed. Only set this on one machine; the other follows.",
-                    )
-                    .size(11.0)
-                    .color(egui::Color32::from_gray(120)),
-                );
-            } else {
                 ui.add_space(6.0);
-                ui.group(|ui| {
-                    ui.label("\u{1F517}  Connect the two machines first");
+
+                // Live connection status banner.
+                self.status_banner(ui);
+                ui.add_space(10.0);
+
+                // Connection & pairing settings card.
+                egui::Frame::none()
+                    .fill(egui::Color32::from_gray(248))
+                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_gray(225)))
+                    .rounding(egui::Rounding::same(8.0_f32))
+                    .inner_margin(egui::Margin::same(12.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(egui::RichText::new("Connection & Pairing").strong());
+                        ui.add_space(4.0);
+                        egui::Grid::new("fields")
+                            .num_columns(2)
+                            .spacing([12.0, 8.0])
+                            .show(ui, |ui| {
+                                ui.label("Pairing code");
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.psk)
+                                            .password(!self.show_psk)
+                                            .desired_width(200.0),
+                                    );
+                                    let eye = if self.show_psk { "Hide" } else { "Show" };
+                                    if ui.button(eye).clicked() {
+                                        self.show_psk = !self.show_psk;
+                                    }
+                                    if ui.button("Copy").clicked() {
+                                        ui.output_mut(|o| o.copied_text = self.psk.clone());
+                                        self.status = "Pairing code copied to clipboard".into();
+                                    }
+                                    if ui.button("New").clicked() {
+                                        self.psk = generate_code();
+                                    }
+                                });
+                                ui.end_row();
+                                ui.label("Port");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.port).desired_width(90.0),
+                                );
+                                ui.end_row();
+                                ui.label("This machine");
+                                ui.text_edit_singleline(&mut self.this_name);
+                                ui.end_row();
+                                ui.label("Other machine");
+                                ui.text_edit_singleline(&mut self.other_name);
+                                ui.end_row();
+                                ui.label("Server host (optional)");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.server_host)
+                                        .hint_text("blank = auto-discover on LAN"),
+                                );
+                                ui.end_row();
+                                ui.label("Local displays");
+                                ui.horizontal(|ui| {
+                                    let summary = self
+                                        .this_displays
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, d)| {
+                                            if d.is_main {
+                                                format!("{}×{} (Main)", d.width, d.height)
+                                            } else {
+                                                format!("{}×{} (#{})", d.width, d.height, i + 1)
+                                            }
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join("  +  ");
+                                    ui.label(summary);
+                                    if ui.small_button("Refresh").clicked() {
+                                        self.refresh_displays();
+                                    }
+                                });
+                                ui.end_row();
+                                ui.label("Other screen");
+                                ui.label(format!(
+                                    "{} × {}  · reported on connect",
+                                    self.other_w.trim(),
+                                    self.other_h.trim()
+                                ));
+                                ui.end_row();
+                            });
+                    });
+
+                ui.add_space(10.0);
+
+                // Monitor arrangement section.
+                if self.peer_known {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Monitor Arrangement").strong());
+                        ui.label(
+                            egui::RichText::new(
+                                "Drag the peer screen to align the green crossing edge",
+                            )
+                            .size(11.5)
+                            .color(egui::Color32::from_gray(110)),
+                        );
+                    });
+                    self.arrangement(ui);
                     ui.label(
                         egui::RichText::new(
-                            "Press Start on both machines (same pairing code). Once they've met, \
-                             the real screen sizes are known and the arrangement unlocks here.",
+                            "Layout changes apply live without restarting. Emergency reclaim hotkey: Left Shift + Right Shift (or F12).",
                         )
-                        .size(12.0),
+                        .size(11.0)
+                        .color(egui::Color32::from_gray(120)),
                     );
-                });
-            }
-
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                if ui.button("Save").clicked() {
-                    match self.build_config() {
-                        Ok(cfg) => match cfg.save(&Config::default_path()) {
-                            Ok(_) => self.status = format!("Saved to {}", Config::default_path().display()),
-                            Err(e) => self.status = format!("Save failed: {e}"),
-                        },
-                        Err(e) => self.status = format!("Invalid: {e}"),
-                    }
+                } else {
+                    ui.group(|ui| {
+                        ui.label("Connect the two machines first");
+                        ui.label(
+                            egui::RichText::new(
+                                "Set the same pairing code on both machines and start ShareCursor. \
+                                 Once connected, the real screen sizes appear and monitor arrangement unlocks here.",
+                            )
+                            .size(12.0),
+                        );
+                    });
                 }
-                if ui.button("Close").clicked() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new("Save").strong().color(egui::Color32::WHITE))
+                                .fill(egui::Color32::from_rgb(0x2b, 0x7a, 0xff)),
+                        )
+                        .clicked()
+                    {
+                        match self.build_config() {
+                            Ok(cfg) => match cfg.save(&Config::default_path()) {
+                                Ok(_) => {
+                                    let needs_restart =
+                                        self.psk != self.saved_psk || self.port != self.saved_port;
+                                    self.saved_psk = self.psk.clone();
+                                    self.saved_port = self.port.clone();
+                                    self.status = if needs_restart {
+                                        "Saved — restart ShareCursor for the new pairing code/port to take effect.".into()
+                                    } else {
+                                        "Saved — monitor layout applied live!".into()
+                                    };
+                                }
+                                Err(e) => self.status = format!("Save failed: {e}"),
+                            },
+                            Err(e) => self.status = format!("Invalid: {e}"),
+                        }
+                    }
+                    if ui.button("Close").clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+                if !self.status.is_empty() {
+                    ui.add_space(4.0);
+                    ui.colored_label(egui::Color32::from_rgb(0x2b, 0x7a, 0xff), &self.status);
                 }
             });
-            if !self.status.is_empty() {
-                ui.add_space(4.0);
-                ui.colored_label(egui::Color32::from_rgb(0x2b, 0x7a, 0xff), &self.status);
-            }
         });
     }
 }
 
 impl SettingsApp {
     fn arrangement(&mut self, ui: &mut egui::Ui) {
-        let (canvas, _) = ui.allocate_exact_size(egui::vec2(500.0, 280.0), egui::Sense::hover());
+        let canvas_w = ui.available_width().max(480.0);
+        let (canvas, _) = ui.allocate_exact_size(egui::vec2(canvas_w, 290.0), egui::Sense::hover());
         let painter = ui.painter_at(canvas);
-        painter.rect_filled(canvas, 10.0, egui::Color32::from_gray(238));
+        painter.rect_filled(canvas, 10.0, egui::Color32::from_rgb(0xf1, 0xf5, 0xf9));
         painter.rect_stroke(
             canvas,
             10.0,
-            egui::Stroke::new(1.0, egui::Color32::from_gray(220)),
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(0xcb, 0xd5, 0xe1)),
         );
 
-        let this_res = egui::vec2(self.this_res.0 as f32, self.this_res.1 as f32);
+        let this_res = egui::vec2(
+            self.this_bounds.width as f32,
+            self.this_bounds.height as f32,
+        );
         let other_res = egui::vec2(
             self.other_w.trim().parse().unwrap_or(1920) as f32,
             self.other_h.trim().parse().unwrap_or(1080) as f32,
         );
 
-        // Scale so BOTH monitors fit inside the canvas, whatever side they're on.
+        // Scale so BOTH machines (including all local displays) fit cleanly.
         let bbox = egui::vec2(this_res.x + other_res.x, this_res.y + other_res.y);
-        let margin = 0.72;
+        let margin = 0.76;
         let scale = (canvas.width() * margin / bbox.x).min(canvas.height() * margin / bbox.y);
         let this_size = this_res * scale;
         let other_size = other_res * scale;
@@ -529,53 +718,88 @@ impl SettingsApp {
             self.drag = seed_rel(self.side, self.offset as f32 * scale, this_size, other_size);
             self.placed = true;
         }
-        // The second monitor can never OVERLAP the first — its edge collides
-        // and slides (macOS Displays). We keep `self.drag` as the relative
-        // placement, then re-centre the PAIR in the canvas each frame so nothing
-        // ever spills outside the box.
         let c0 = canvas.center();
         let this_rect0 = egui::Rect::from_center_size(c0, this_size);
         let mut other0 = c0 + self.drag;
         other0 = resolve_overlap(this_rect0, other0, other_size);
         self.drag = other0 - c0;
-        // Shift both so the bounding box of the two screens is centred.
-        let bbox = this_rect0.union(egui::Rect::from_center_size(other0, other_size));
-        let shift = canvas.center() - bbox.center();
+
+        // Centre the combined pair inside the canvas.
+        let combined = this_rect0.union(egui::Rect::from_center_size(other0, other_size));
+        let shift = canvas.center() - combined.center();
         let this_center = c0 + shift;
         let other_center = other0 + shift;
         let this_rect = egui::Rect::from_center_size(this_center, this_size);
         let other_rect = egui::Rect::from_center_size(other_center, other_size);
 
-        let blue = egui::Color32::from_rgb(0x2b, 0x7a, 0xff);
-        let label = |p: &egui::Painter, r: egui::Rect, name: &str, w: u32, h: u32, col| {
+        let blue_main = egui::Color32::from_rgb(0x25, 0x63, 0xeb);
+        let blue_sub = egui::Color32::from_rgb(0x3b, 0x82, 0xf6);
+        let draw_label = |p: &egui::Painter, r: egui::Rect, title: &str, sub: &str, col| {
+            let title_size = if r.width() < 75.0 { 10.5 } else { 12.5 };
+            let sub_size = if r.width() < 75.0 { 9.5 } else { 10.5 };
             p.text(
                 r.center() - egui::vec2(0.0, 7.0),
                 egui::Align2::CENTER_CENTER,
-                name,
-                egui::FontId::proportional(13.0),
+                title,
+                egui::FontId::proportional(title_size),
                 col,
             );
             p.text(
-                r.center() + egui::vec2(0.0, 9.0),
+                r.center() + egui::vec2(0.0, 8.0),
                 egui::Align2::CENTER_CENTER,
-                format!("{w}×{h}"),
-                egui::FontId::proportional(11.0),
+                sub,
+                egui::FontId::proportional(sub_size),
                 col,
             );
         };
 
-        // This monitor (blue, fixed).
-        painter.rect_filled(this_rect, 6.0, blue);
-        label(
-            &painter,
-            this_rect,
-            &self.this_name,
-            self.this_res.0,
-            self.this_res.1,
-            egui::Color32::WHITE,
-        );
+        // If this machine has multiple displays, draw a subtle dashed/tinted
+        // group outline showing the combined desktop bounding box.
+        if self.this_displays.len() > 1 {
+            painter.rect_filled(
+                this_rect.expand(3.0),
+                8.0,
+                egui::Color32::from_rgba_unmultiplied(0x25, 0x63, 0xeb, 22),
+            );
+            painter.rect_stroke(
+                this_rect.expand(3.0),
+                8.0,
+                egui::Stroke::new(
+                    1.0_f32,
+                    egui::Color32::from_rgba_unmultiplied(0x25, 0x63, 0xeb, 90),
+                ),
+            );
+        }
 
-        // Other monitor (draggable, grey).
+        // Draw EVERY physical display on this machine at its true relative
+        // coordinates inside `this_rect`.
+        for (idx, d) in self.this_displays.iter().enumerate() {
+            let rx = (d.x - self.this_bounds.min_x) as f32 * scale;
+            let ry = (d.y - self.this_bounds.min_y) as f32 * scale;
+            let rw = d.width as f32 * scale;
+            let rh = d.height as f32 * scale;
+            let d_rect =
+                egui::Rect::from_min_size(this_rect.min + egui::vec2(rx, ry), egui::vec2(rw, rh))
+                    .shrink(1.0);
+            let fill = if d.is_main { blue_main } else { blue_sub };
+            painter.rect_filled(d_rect, 6.0, fill);
+            painter.rect_stroke(
+                d_rect,
+                6.0,
+                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(0x1d, 0x4e, 0xd8)),
+            );
+            let title = if self.this_displays.len() == 1 {
+                self.this_name.clone()
+            } else if d.is_main {
+                format!("{} (Main)", self.this_name)
+            } else {
+                format!("Display {}", idx + 1)
+            };
+            let sub = format!("{}×{}", d.width, d.height);
+            draw_label(&painter, d_rect, &title, &sub, egui::Color32::WHITE);
+        }
+
+        // Other monitor (draggable, slate).
         let resp = ui.interact(
             other_rect,
             ui.make_persistent_id("other_mon"),
@@ -591,23 +815,58 @@ impl SettingsApp {
         // Keep the saved offset in sync with the current placement.
         self.offset = offset_from_rel(self.side, self.drag, this_size, other_size, scale);
         let fill = if resp.dragged() {
-            egui::Color32::from_gray(120)
+            egui::Color32::from_rgb(0x47, 0x55, 0x69)
         } else {
-            egui::Color32::from_gray(150)
+            egui::Color32::from_rgb(0x64, 0x74, 0x8b)
         };
         painter.rect_filled(other_rect, 6.0, fill);
         painter.rect_stroke(
             other_rect,
             6.0,
-            egui::Stroke::new(1.5, egui::Color32::from_gray(90)),
+            egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(0x33, 0x41, 0x55)),
         );
-        label(
+        draw_label(
             &painter,
             other_rect,
             &self.other_name,
-            other_res.x as u32,
-            other_res.y as u32,
+            &format!("{}×{}", other_res.x as u32, other_res.y as u32),
             egui::Color32::WHITE,
         );
+
+        // Highlight the active crossing seam in green so the user can see the
+        // exact overlap span where the cursor crosses between machines.
+        let seam_col = egui::Color32::from_rgb(0x22, 0xc5, 0x5e);
+        match self.side {
+            Side::Left | Side::Right => {
+                let y0 = this_rect.min.y.max(other_rect.min.y);
+                let y1 = this_rect.max.y.min(other_rect.max.y);
+                if y1 > y0 {
+                    let x = if self.side == Side::Left {
+                        (this_rect.min.x + other_rect.max.x) / 2.0
+                    } else {
+                        (this_rect.max.x + other_rect.min.x) / 2.0
+                    };
+                    painter.line_segment(
+                        [egui::pos2(x, y0), egui::pos2(x, y1)],
+                        egui::Stroke::new(3.5_f32, seam_col),
+                    );
+                }
+            }
+            Side::Top | Side::Bottom => {
+                let x0 = this_rect.min.x.max(other_rect.min.x);
+                let x1 = this_rect.max.x.min(other_rect.max.x);
+                if x1 > x0 {
+                    let y = if self.side == Side::Top {
+                        (this_rect.min.y + other_rect.max.y) / 2.0
+                    } else {
+                        (this_rect.max.y + other_rect.min.y) / 2.0
+                    };
+                    painter.line_segment(
+                        [egui::pos2(x0, y), egui::pos2(x1, y)],
+                        egui::Stroke::new(3.5_f32, seam_col),
+                    );
+                }
+            }
+        }
     }
 }

@@ -6,10 +6,73 @@
 
 use sharecursor_protocol::Edge;
 
-/// Which edges of this machine's screen border another machine, plus the
-/// screen size used to test the cursor position.
+/// Physical monitor rectangle in the OS virtual-desktop coordinate space.
+///
+/// On multi-monitor setups (e.g. a MacBook built-in display next to an external
+/// display), secondary monitors can have negative `x`/`y` coordinates or extend
+/// beyond the main display's dimensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplayRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub is_main: bool,
+}
+
+/// Union bounding box covering all physical displays on one machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DesktopBounds {
+    pub min_x: i32,
+    pub min_y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl DesktopBounds {
+    /// Compute the bounding box covering all `displays`. Falls back to a
+    /// 1920×1080 origin-aligned box if `displays` is empty.
+    #[allow(dead_code)]
+    pub fn from_displays(displays: &[DisplayRect]) -> Self {
+        if displays.is_empty() {
+            return Self {
+                min_x: 0,
+                min_y: 0,
+                width: 1920,
+                height: 1080,
+            };
+        }
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+        for d in displays {
+            min_x = min_x.min(d.x);
+            min_y = min_y.min(d.y);
+            max_x = max_x.max(d.x + d.width as i32);
+            max_y = max_y.max(d.y + d.height as i32);
+        }
+        Self {
+            min_x,
+            min_y,
+            width: (max_x - min_x).max(1) as u32,
+            height: (max_y - min_y).max(1) as u32,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+}
+
+/// Which edges of this machine's screen (or multi-monitor desktop) border
+/// another machine, plus the desktop origin and dimensions used to test the
+/// cursor position.
 #[derive(Debug, Clone, Copy)]
 pub struct EdgeConfig {
+    pub min_x: i32,
+    pub min_y: i32,
     pub width: i32,
     pub height: i32,
     pub left: bool,
@@ -19,9 +82,30 @@ pub struct EdgeConfig {
 }
 
 impl EdgeConfig {
-    /// Build from a screen size and which edges have neighbours.
+    /// Build from a single-display screen size rooted at `(0, 0)` and which
+    /// edges have neighbours.
+    #[allow(dead_code)]
     pub fn new(width: u32, height: u32, left: bool, right: bool, top: bool, bottom: bool) -> Self {
+        Self::with_origin(0, 0, width, height, left, right, top, bottom)
+    }
+
+    /// Build from virtual-desktop bounds `(min_x, min_y, width, height)` so
+    /// multi-monitor setups only trigger on true outer edges, never on internal
+    /// seams between local displays.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_origin(
+        min_x: i32,
+        min_y: i32,
+        width: u32,
+        height: u32,
+        left: bool,
+        right: bool,
+        top: bool,
+        bottom: bool,
+    ) -> Self {
         Self {
+            min_x,
+            min_y,
             width: width as i32,
             height: height as i32,
             left,
@@ -34,6 +118,8 @@ impl EdgeConfig {
     /// No neighbours anywhere (auto edge-switching effectively disabled).
     pub fn none() -> Self {
         Self {
+            min_x: 0,
+            min_y: 0,
             width: 0,
             height: 0,
             left: false,
@@ -43,23 +129,41 @@ impl EdgeConfig {
         }
     }
 
-    /// If the cursor at `(x, y)` sits on an edge that has a neighbour, return
-    /// that edge. Left/right take priority over top/bottom at the corners.
+    /// If the cursor at `(x, y)` sits on an outer edge that has a neighbour,
+    /// return that edge. Left/right take priority over top/bottom at corners.
     pub fn hit(&self, x: i32, y: i32) -> Option<Edge> {
-        if self.left && x <= 0 {
+        if self.left && self.width > 0 && x <= self.min_x {
             return Some(Edge::Left);
         }
-        if self.right && self.width > 0 && x >= self.width - 1 {
+        if self.right && self.width > 0 && x >= self.min_x + self.width - 1 {
             return Some(Edge::Right);
         }
-        if self.top && y <= 0 {
+        if self.top && self.height > 0 && y <= self.min_y {
             return Some(Edge::Top);
         }
-        if self.bottom && self.height > 0 && y >= self.height - 1 {
+        if self.bottom && self.height > 0 && y >= self.min_y + self.height - 1 {
             return Some(Edge::Bottom);
         }
         None
     }
+
+    /// Convert a raw OS cursor coordinate `(x, y)` to a 0-based perpendicular
+    /// offset along `edge` within this desktop's bounds.
+    #[allow(dead_code)]
+    pub fn perp_for(&self, edge: Edge, x: i32, y: i32) -> i32 {
+        match edge {
+            Edge::Left | Edge::Right => y - self.min_y,
+            Edge::Top | Edge::Bottom => x - self.min_x,
+        }
+    }
+}
+
+/// Absolute pixel where the cursor should appear when control enters a desktop
+/// with bounds `bounds` from `edge`, at 0-based perpendicular pixel `perp`.
+#[allow(dead_code)]
+pub fn entry_point_in(bounds: DesktopBounds, edge: Edge, perp: i32) -> (i32, i32) {
+    let (rx, ry) = entry_point(edge, perp, bounds.width, bounds.height);
+    (bounds.min_x + rx, bounds.min_y + ry)
 }
 
 /// Absolute pixel where the cursor should appear when control enters a screen
@@ -252,5 +356,50 @@ mod tests {
             500,
             0
         ));
+    }
+
+    #[test]
+    fn multimonitor_outer_edges_ignore_internal_seams() {
+        // Built-in MacBook display to the left of main 2560x1440 monitor.
+        let displays = [
+            DisplayRect {
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                is_main: true,
+            },
+            DisplayRect {
+                x: -1512,
+                y: 458,
+                width: 1512,
+                height: 982,
+                is_main: false,
+            },
+        ];
+        let bounds = DesktopBounds::from_displays(&displays);
+        assert_eq!(bounds.min_x, -1512);
+        assert_eq!(bounds.min_y, 0);
+        assert_eq!(bounds.width, 4072);
+        assert_eq!(bounds.height, 1440);
+
+        let cfg = EdgeConfig::with_origin(
+            bounds.min_x,
+            bounds.min_y,
+            bounds.width,
+            bounds.height,
+            true,
+            true,
+            false,
+            false,
+        );
+        // Crossing the internal seam between the two Mac displays must NOT trigger.
+        assert_eq!(cfg.hit(0, 600), None);
+        // True outer left edge of the MacBook display triggers Left.
+        assert_eq!(cfg.hit(-1512, 600), Some(Edge::Left));
+        // True outer right edge of the external monitor triggers Right.
+        assert_eq!(cfg.hit(2559, 600), Some(Edge::Right));
+        // Entry point lands inside the MacBook display's left edge.
+        assert_eq!(entry_point_in(bounds, Edge::Left, 600), (-1504, 600));
     }
 }

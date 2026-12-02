@@ -72,12 +72,12 @@ mod tests {
         // Leave the server's RIGHT edge at y=432 → enter the client's LEFT edge
         // at y=432 on a 2560×1440 screen.
         assert_eq!(
-            entry_point(opposite(Edge::Right), 432, 2560, 1440),
+            crate::edge::entry_point(opposite(Edge::Right), 432, 2560, 1440),
             (8, 432)
         );
         // Leave BOTTOM at x=1440 → enter TOP at x=1440 on a 1920×1080 screen.
         assert_eq!(
-            entry_point(opposite(Edge::Bottom), 1440, 1920, 1080),
+            crate::edge::entry_point(opposite(Edge::Bottom), 1440, 1920, 1080),
             (1440, 8)
         );
     }
@@ -100,8 +100,11 @@ use crate::clipboard;
 use crate::config::Config;
 use crate::control::{Control, EDGE_COOLDOWN};
 use crate::discovery;
-use crate::edge::{client_return_span, entry_point, map_to_client, perp_dim, EdgeConfig};
+use crate::edge::{
+    client_return_span, entry_point_in, map_to_client, perp_dim, DesktopBounds, EdgeConfig,
+};
 use crate::filexfer::FileReceiver;
+use crate::status;
 use crate::transport::InputChannel;
 
 /// Everything one symmetric peer session shares between the capture thread,
@@ -117,8 +120,14 @@ struct Shared {
     border: Arc<Mutex<Option<Edge>>>,
     /// The peer's screen size (LIVE, learned from its Hello).
     peer_screen: Arc<Mutex<(u32, u32)>>,
-    /// My own screen size.
-    screen: (u32, u32),
+    /// The peer's display name (learned from Hello).
+    peer_name: Arc<Mutex<Option<String>>>,
+    /// The peer's IP address (for status UI).
+    peer_ip: Arc<Mutex<Option<String>>>,
+    /// Full virtual-desktop bounds covering all local physical displays.
+    bounds: DesktopBounds,
+    /// Main display size (used for macOS cursor parking).
+    main_screen: (u32, u32),
     /// Outgoing bulk-channel sender (set once the bulk thread is up) — lets the
     /// pump push a refreshed Hello when the user re-arranges mid-session.
     hello_tx: Arc<Mutex<Option<mpsc::Sender<BulkMsg>>>>,
@@ -136,8 +145,21 @@ fn current_cfg_mtime() -> Option<SystemTime> {
 /// Build the shared state from the local config (arrangement may be absent —
 /// the peer's Hello can supply it later).
 fn build_shared(cfg: &Config) -> Shared {
-    let (sw, sh) = screen_size(cfg);
-    tracing::info!(width = sw, height = sh, "screen size (auto-detected)");
+    let displays = crate::emit::all_displays();
+    let bounds = DesktopBounds::from_displays(&displays);
+    let main_screen = displays
+        .iter()
+        .find(|d| d.is_main)
+        .map(|d| (d.width, d.height))
+        .unwrap_or_else(|| bounds.size());
+    tracing::info!(
+        displays = displays.len(),
+        min_x = bounds.min_x,
+        min_y = bounds.min_y,
+        width = bounds.width,
+        height = bounds.height,
+        "desktop bounds (auto-detected)"
+    );
     let border = cfg.machine(&cfg.name).and_then(|m| {
         if m.right.is_some() {
             Some(Edge::Right)
@@ -152,9 +174,11 @@ fn build_shared(cfg: &Config) -> Shared {
         }
     });
     let edges = match (cfg.machine(&cfg.name), cfg.auto_edge_switch) {
-        (Some(m), true) => EdgeConfig::new(
-            sw,
-            sh,
+        (Some(m), true) => EdgeConfig::with_origin(
+            bounds.min_x,
+            bounds.min_y,
+            bounds.width,
+            bounds.height,
             m.left.is_some(),
             m.right.is_some(),
             m.top.is_some(),
@@ -173,19 +197,23 @@ fn build_shared(cfg: &Config) -> Shared {
         arrangement: Arc::new(Mutex::new((edges, cfg.offset))),
         border: Arc::new(Mutex::new(border)),
         peer_screen: Arc::new(Mutex::new(peer_screen)),
-        screen: (sw, sh),
+        peer_name: Arc::new(Mutex::new(None)),
+        peer_ip: Arc::new(Mutex::new(None)),
+        bounds,
+        main_screen,
         hello_tx: Arc::new(Mutex::new(None)),
         cfg_mtime: Arc::new(Mutex::new(current_cfg_mtime())),
     }
 }
 
-/// My own Hello: name + screen + my arrangement (so a peer with none adopts it).
-/// `refresh` = the user just re-arranged; the peer must adopt unconditionally.
+/// My own Hello: name + desktop bounds size + my arrangement (so a peer with
+/// none adopts it). `refresh` = the user just re-arranged; the peer must adopt
+/// unconditionally.
 fn my_hello(cfg_name: &str, sh: &Shared, refresh: bool) -> BulkMsg {
     BulkMsg::Hello {
         version: sharecursor_protocol::PROTOCOL_VERSION,
         name: cfg_name.to_string(),
-        screen: sh.screen,
+        screen: sh.bounds.size(),
         edge: *sh.border.lock().unwrap(),
         offset: sh.arrangement.lock().unwrap().1,
         refresh,
@@ -220,16 +248,6 @@ fn load_config() -> anyhow::Result<Config> {
     Config::load(&path)
 }
 
-/// This machine's screen size. Always prefer the LIVE OS-detected size so a
-/// stale value in the config can never break edge detection or the offset math;
-/// a config `screen` is only a fallback when detection isn't available.
-fn screen_size(cfg: &Config) -> (u32, u32) {
-    crate::emit::main_display_size()
-        .ok()
-        .or_else(|| cfg.machine(&cfg.name).and_then(|m| m.screen))
-        .unwrap_or((1920, 1080))
-}
-
 fn resolve(addr: &str) -> anyhow::Result<SocketAddr> {
     addr.to_socket_addrs()?
         .next()
@@ -259,6 +277,7 @@ pub fn pair() -> anyhow::Result<()> {
         });
     }
     tracing::info!(name = %me, "auto-pairing: listening, advertising and searching…");
+    status::publish_pairing("Searching for peer on LAN…");
 
     let my_id = Config::ensure_device_id(&Config::default_path());
     loop {
@@ -273,10 +292,17 @@ pub fn pair() -> anyhow::Result<()> {
             // Deterministic tiebreaker on the ids: exactly one side dials.
             if my_id > pid {
                 tracing::info!(%peer, %addr, "paired — dialing");
+                status::publish_pairing(format!("Connecting to {peer} ({})…", addr.ip()));
                 loop {
                     match connect(Some(&addr.to_string())) {
-                        Ok(()) => tracing::info!("peer disconnected; reconnecting in 2s"),
-                        Err(e) => tracing::warn!(error = %e, "connect failed; retrying in 2s"),
+                        Ok(()) => {
+                            tracing::info!("peer disconnected; reconnecting in 2s");
+                            status::publish_pairing(format!("Reconnecting to {peer}…"));
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "connect failed; retrying in 2s");
+                            status::publish_error(format!("Connect failed: {e}"));
+                        }
                     }
                     std::thread::sleep(Duration::from_secs(2));
                 }
@@ -410,6 +436,9 @@ fn serve_bulk(
             }) => {
                 tracing::info!(peer = %name, width = screen.0, height = screen.1, "peer reported its screen size (Hello)");
                 *sh.peer_screen.lock().unwrap() = screen;
+                *sh.peer_name.lock().unwrap() = Some(name.clone());
+                let ip = sh.peer_ip.lock().unwrap().clone();
+                status::publish_connected(Some(name.clone()), ip, Some(screen));
                 record_peer_screen(&name, screen, &sh);
                 if let Some(their_edge) = edge {
                     let cur_border = *sh.border.lock().unwrap();
@@ -421,9 +450,11 @@ fn serve_bulk(
                     if (refresh || adopt || !have_own) && changed {
                         *sh.border.lock().unwrap() = Some(my_edge);
                         *sh.arrangement.lock().unwrap() = (
-                            EdgeConfig::new(
-                                sh.screen.0,
-                                sh.screen.1,
+                            EdgeConfig::with_origin(
+                                sh.bounds.min_x,
+                                sh.bounds.min_y,
+                                sh.bounds.width,
+                                sh.bounds.height,
                                 my_edge == Edge::Left,
                                 my_edge == Edge::Right,
                                 my_edge == Edge::Top,
@@ -443,6 +474,12 @@ fn serve_bulk(
             Ok(_) => {}
             Err(e) => {
                 tracing::warn!(error = %e, "bulk channel closed");
+                let msg = e.to_string();
+                if msg.contains("decrypt") {
+                    status::publish_error("Pairing code mismatch (decrypt failed)");
+                } else {
+                    status::publish_disconnected("Peer disconnected; waiting for peer…");
+                }
                 sh.control.set_connected(false);
                 *sh.hello_tx.lock().unwrap() = None;
                 return Ok(());
@@ -511,7 +548,7 @@ fn run_peer_input(
                     control.peer_away.store(true, Ordering::Relaxed);
                     control.host_armed.store(false, Ordering::Relaxed);
                     *control.host_span.lock().unwrap() = Some((edge, span));
-                    let (ex, ey) = entry_point(edge, pos, sh.screen.0, sh.screen.1);
+                    let (ex, ey) = entry_point_in(sh.bounds, edge, pos);
                     let _ = injector.move_to(ex, ey);
                     tracing::info!(?edge, ex, ey, "peer pointer entered my screen");
                 }
@@ -526,7 +563,7 @@ fn run_peer_input(
                         // macOS re-shows + warps in capture; elsewhere warp here.
                         #[cfg(not(target_os = "macos"))]
                         if let Some(p) = pos {
-                            let (ex, ey) = entry_point(border, p, sh.screen.0, sh.screen.1);
+                            let (ex, ey) = entry_point_in(sh.bounds, border, p);
                             let _ = injector.move_to(ex, ey);
                         }
                         tracing::info!("my pointer came home");
@@ -552,6 +589,11 @@ fn run_peer_input(
                         p,
                     );
                 }
+                // Refresh status.toml timestamp so Settings knows we're live.
+                let pname = sh.peer_name.lock().unwrap().clone();
+                let pip = sh.peer_ip.lock().unwrap().clone();
+                let pscr = *sh.peer_screen.lock().unwrap();
+                status::publish_connected(pname, pip, (pscr.0 > 0 && pscr.1 > 0).then_some(pscr));
             }
         }
 
@@ -586,7 +628,7 @@ fn run_peer_input(
                     let (edge_out, pos, span) = match *control.entry.lock().unwrap() {
                         Some((edge, perp)) => {
                             let cdim = perp_dim(edge, ps.0, ps.1);
-                            let sdim = perp_dim(edge, sh.screen.0, sh.screen.1) as i32;
+                            let sdim = perp_dim(edge, sh.bounds.width, sh.bounds.height) as i32;
                             (
                                 edge,
                                 map_to_client(perp, offset, cdim),
@@ -597,7 +639,7 @@ fn run_peer_input(
                             // Hotkey push: enter at the peer's centre.
                             let border = sh.border.lock().unwrap().unwrap_or(Edge::Right);
                             let cdim = perp_dim(border, ps.0, ps.1);
-                            let sdim = perp_dim(border, sh.screen.0, sh.screen.1) as i32;
+                            let sdim = perp_dim(border, sh.bounds.width, sh.bounds.height) as i32;
                             (
                                 border,
                                 cdim as i32 / 2,
@@ -677,10 +719,14 @@ pub fn serve(bind: &str) -> anyhow::Result<()> {
             arrangement: sh.arrangement.clone(),
             border: sh.border.clone(),
             peer_screen: sh.peer_screen.clone(),
-            screen: sh.screen,
+            peer_name: Arc::new(Mutex::new(None)),
+            peer_ip: Arc::new(Mutex::new(Some(peer_ip.clone()))),
+            bounds: sh.bounds,
+            main_screen: sh.main_screen,
             hello_tx: Arc::new(Mutex::new(None)),
             cfg_mtime: sh.cfg_mtime.clone(),
         };
+        status::publish_connected(None, Some(peer_ip.clone()), None);
 
         // Only attach the singleton global capture once a peer is actually
         // authenticated, so local mouse/keyboard can never be swallowed while
@@ -692,7 +738,8 @@ pub fn serve(bind: &str) -> anyhow::Result<()> {
             tx,
             control: session_sh.control.clone(),
             arrangement: session_sh.arrangement.clone(),
-            screen: session_sh.screen,
+            main_screen: session_sh.main_screen,
+            bounds: session_sh.bounds,
             peer_screen: session_sh.peer_screen.clone(),
         });
 
@@ -712,6 +759,11 @@ pub fn serve(bind: &str) -> anyhow::Result<()> {
         udp.set_read_timeout(Some(Duration::from_millis(1)))?;
         if let Err(e) = run_peer_input(&udp, &rx, &session_sh, &cfg.name, None) {
             tracing::warn!(error = %e, "input session ended; awaiting a new peer");
+            if e.to_string().contains("NoPermission") {
+                status::publish_error("macOS Accessibility permission required");
+            } else {
+                status::publish_error(format!("Input error: {e}"));
+            }
         }
         if let Some(c) = bulk_closer {
             c.shutdown();
@@ -752,6 +804,8 @@ pub fn connect(server: Option<&str>) -> anyhow::Result<()> {
     tracing::info!("authenticated with peer (encrypted session established)");
 
     let sh = build_shared(&cfg);
+    *sh.peer_ip.lock().unwrap() = Some(server_addr.ip().to_string());
+    status::publish_connected(None, Some(server_addr.ip().to_string()), None);
 
     // SYMMETRIC: the dialer attaches to the process-wide singleton capture
     // once authenticated. Dropping `_capture_guard` detaches it cleanly on
@@ -762,7 +816,8 @@ pub fn connect(server: Option<&str>) -> anyhow::Result<()> {
         tx,
         control: sh.control.clone(),
         arrangement: sh.arrangement.clone(),
-        screen: sh.screen,
+        main_screen: sh.main_screen,
+        bounds: sh.bounds,
         peer_screen: sh.peer_screen.clone(),
     });
 

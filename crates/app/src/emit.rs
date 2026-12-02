@@ -5,6 +5,7 @@
 use enigo::{Axis, Button as EButton, Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
 use sharecursor_protocol::{InputEvent, MouseButton};
 
+use crate::edge::DisplayRect;
 use crate::keymap;
 
 /// Query the main display size (width, height) in the OS coordinate space.
@@ -15,6 +16,131 @@ pub fn main_display_size() -> anyhow::Result<(u32, u32)> {
         .main_display()
         .map_err(|e| anyhow::anyhow!("main_display: {e:?}"))?;
     Ok((w.max(1) as u32, h.max(1) as u32))
+}
+
+/// Enumerate all active physical displays in OS virtual-desktop coordinates.
+/// Main display is sorted first. Falls back to `main_display_size()` if
+/// platform enumeration is unavailable.
+pub fn all_displays() -> Vec<DisplayRect> {
+    #[cfg(target_os = "macos")]
+    {
+        let list = macos_displays();
+        if !list.is_empty() {
+            return list;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let list = windows_displays();
+        if !list.is_empty() {
+            return list;
+        }
+    }
+    let (w, h) = main_display_size().unwrap_or((1920, 1080));
+    vec![DisplayRect {
+        x: 0,
+        y: 0,
+        width: w,
+        height: h,
+        is_main: true,
+    }]
+}
+
+#[cfg(target_os = "macos")]
+fn macos_displays() -> Vec<DisplayRect> {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGMainDisplayID() -> u32;
+        fn CGGetActiveDisplayList(max_displays: u32, active: *mut u32, count: *mut u32) -> i32;
+        fn CGDisplayBounds(display: u32) -> CGRect;
+    }
+
+    let mut ids = [0u32; 16];
+    let mut count = 0u32;
+    let err = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+    if err != 0 || count == 0 {
+        return Vec::new();
+    }
+    let main_id = unsafe { CGMainDisplayID() };
+    let mut out = Vec::with_capacity(count as usize);
+    for &id in &ids[..count.min(ids.len() as u32) as usize] {
+        let b = unsafe { CGDisplayBounds(id) };
+        let w = b.size.width.round().max(1.0) as u32;
+        let h = b.size.height.round().max(1.0) as u32;
+        out.push(DisplayRect {
+            x: b.origin.x.round() as i32,
+            y: b.origin.y.round() as i32,
+            width: w,
+            height: h,
+            is_main: id == main_id,
+        });
+    }
+    // Put the main display first for predictable UI labelling.
+    out.sort_by_key(|d| (!d.is_main, d.x, d.y));
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn windows_displays() -> Vec<DisplayRect> {
+    use windows_sys::Win32::Foundation::{BOOL, LPARAM, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    };
+    const MONITORINFOF_PRIMARY: u32 = 1;
+
+    unsafe extern "system" fn callback(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _lprect: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let list = &mut *(data as *mut Vec<DisplayRect>);
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(hmon, &mut info) != 0 {
+            let r = info.rcMonitor;
+            let w = (r.right - r.left).max(1) as u32;
+            let h = (r.bottom - r.top).max(1) as u32;
+            list.push(DisplayRect {
+                x: r.left,
+                y: r.top,
+                width: w,
+                height: h,
+                is_main: (info.dwFlags & MONITORINFOF_PRIMARY) != 0,
+            });
+        }
+        1
+    }
+
+    let mut out: Vec<DisplayRect> = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            Some(callback),
+            &mut out as *mut Vec<DisplayRect> as LPARAM,
+        );
+    }
+    out.sort_by_key(|d| (!d.is_main, d.x, d.y));
+    out
 }
 
 pub struct Injector {

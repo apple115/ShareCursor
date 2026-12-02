@@ -19,7 +19,7 @@ use rdev::{Event, EventType};
 use sharecursor_protocol::{Edge, InputEvent, MouseButton};
 
 use crate::control::{Control, EDGE_COOLDOWN};
-use crate::edge::EdgeConfig;
+use crate::edge::{DesktopBounds, EdgeConfig};
 use crate::keymap;
 
 /// Hotkey that toggles whether control is on the remote client.
@@ -136,7 +136,12 @@ pub struct CaptureSession {
     pub tx: Sender<InputEvent>,
     pub control: Arc<Control>,
     pub arrangement: Arc<Mutex<(EdgeConfig, i32)>>,
-    pub screen: (u32, u32),
+    /// Main display size (used for macOS warp-to-centre parking so the hidden
+    /// cursor always stays on a real physical display, even on L-shaped
+    /// multi-monitor setups).
+    pub main_screen: (u32, u32),
+    /// Full virtual-desktop bounds covering all local physical displays.
+    pub bounds: DesktopBounds,
     pub peer_screen: Arc<Mutex<(u32, u32)>>,
 }
 
@@ -261,9 +266,12 @@ fn run_singleton() -> anyhow::Result<()> {
             return Some(event);
         }
 
-        let screen = session.screen;
+        let main_screen = session.main_screen;
+        let bounds = session.bounds;
         #[cfg(target_os = "macos")]
-        let (cx, cy) = (screen.0 as f64 / 2.0, screen.1 as f64 / 2.0);
+        let (cx, cy) = (main_screen.0 as f64 / 2.0, main_screen.1 as f64 / 2.0);
+        #[cfg(not(target_os = "macos"))]
+        let _ = main_screen;
 
         // --- Reliable both-Shift escape combo (does not swallow the keys, so
         //     capitals still work when typing on the remote). ---
@@ -311,10 +319,10 @@ fn run_singleton() -> anyhow::Result<()> {
                     if let Some((e, _)) = *control.host_span.lock().unwrap() {
                         const ARM: i32 = 60;
                         let armed = match e {
-                            Edge::Left => xi > ARM,
-                            Edge::Right => xi < screen.0 as i32 - 1 - ARM,
-                            Edge::Top => yi > ARM,
-                            Edge::Bottom => yi < screen.1 as i32 - 1 - ARM,
+                            Edge::Left => xi > bounds.min_x + ARM,
+                            Edge::Right => xi < bounds.min_x + bounds.width as i32 - 1 - ARM,
+                            Edge::Top => yi > bounds.min_y + ARM,
+                            Edge::Bottom => yi < bounds.min_y + bounds.height as i32 - 1 - ARM,
                         };
                         if armed {
                             control.host_armed.store(true, Ordering::Relaxed);
@@ -324,11 +332,8 @@ fn run_singleton() -> anyhow::Result<()> {
                 // Arrangement is LIVE: it may arrive/change via the peer's Hello.
                 let (edges, offset) = *session.arrangement.lock().unwrap();
                 if let Some(edge) = edges.hit(xi, yi) {
-                    // Position along the edge (this-screen coordinates).
-                    let perp = match edge {
-                        Edge::Left | Edge::Right => yi,
-                        Edge::Top | Edge::Bottom => xi,
-                    };
+                    // 0-based position along the edge within this desktop's bounds.
+                    let perp = edges.perp_for(edge, xi, yi);
                     if control.peer_away.load(Ordering::Relaxed) {
                         // The visitor leaves through the edge it entered, within
                         // the span its PointerEnter allowed — and only once armed.
@@ -349,7 +354,7 @@ fn run_singleton() -> anyhow::Result<()> {
                         // spans) so the cursor can never get stuck "away" on an
                         // arrangement that doesn't exist.
                         let peer = *session.peer_screen.lock().unwrap();
-                        if crate::edge::crossing_allowed(screen, peer, edge, perp, offset) {
+                        if crate::edge::crossing_allowed(bounds.size(), peer, edge, perp, offset) {
                             *control.entry.lock().unwrap() = Some((edge, perp));
                             control.my_away.store(true, Ordering::Relaxed);
                             tracing::info!(?edge, perp, "my pointer crossed to the peer");
@@ -377,7 +382,7 @@ fn run_singleton() -> anyhow::Result<()> {
                 // returns at the matching spot (not the centre).
                 let (wx, wy) = match control.return_to.lock().unwrap().take() {
                     Some((edge, perp)) => {
-                        let (px, py) = crate::edge::entry_point(edge, perp, screen.0, screen.1);
+                        let (px, py) = crate::edge::entry_point_in(bounds, edge, perp);
                         (px as f64, py as f64)
                     }
                     None => (cx, cy),
@@ -415,9 +420,9 @@ fn run_singleton() -> anyhow::Result<()> {
                             // motion.
                             let margin = 100.0_f64.min(cx / 2.0).min(cy / 2.0);
                             let near_edge = mx < margin
-                                || mx > (screen.0 as f64 - margin)
+                                || mx > (main_screen.0 as f64 - margin)
                                 || my < margin
-                                || my > (screen.1 as f64 - margin);
+                                || my > (main_screen.1 as f64 - margin);
                             if near_edge {
                                 mac_cursor::warp_to(cx, cy);
                                 awaiting_warp.store(true, Ordering::Relaxed);

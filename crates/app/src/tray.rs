@@ -20,10 +20,13 @@ use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIconBuilder};
 
 use crate::config::Config;
+use crate::status::{self, RuntimeStatus};
 
 /// Messages pumped into the tao event loop.
 enum UserEvent {
     Menu(MenuEvent),
+    Status(RuntimeStatus),
+    PairStopped,
 }
 
 /// Launch the tray/menu-bar app. Blocks running the event loop.
@@ -38,8 +41,14 @@ pub fn run() -> anyhow::Result<()> {
         let _ = proxy.send_event(UserEvent::Menu(event));
     }));
 
+    // Push live connection status updates straight into the tray menu.
+    let status_proxy = event_loop.create_proxy();
+    status::set_observer(move |st| {
+        let _ = status_proxy.send_event(UserEvent::Status(st.clone()));
+    });
+
     // Menu items — ids captured so we can match clicks.
-    let item_status = MenuItem::new("ShareCursor — idle", false, None);
+    let item_status = MenuItem::new("○ ShareCursor — starting…", false, None);
     let item_start = MenuItem::new("Start (find & connect the other PC)", true, None);
     let item_settings = MenuItem::new("Settings & Monitor Manager…", true, None);
     let item_quit = MenuItem::new("Quit ShareCursor", true, None);
@@ -57,19 +66,16 @@ pub fn run() -> anyhow::Result<()> {
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&item_quit)?;
 
-    // Behave like a background service: if the config already says which side
-    // this machine is, start it automatically so the user doesn't have to click
-    // Start every login. Without a role, wait for a menu choice.
-    // One button, one behaviour: auto-pair (role in the config only decides who
-    // listens; control is symmetric either way). Starts immediately on launch.
-    item_status.set_text("ShareCursor — pairing…");
-    if spawn_pair() {
+    // Start auto-pairing immediately on launch.
+    let stop_proxy = event_loop.create_proxy();
+    if spawn_pair(stop_proxy.clone()) {
+        item_status.set_text("○ Searching for peer on LAN…");
         item_start.set_enabled(false);
     }
 
     // The tray icon must be created after the loop starts on macOS, so we build
     // it lazily on the first `Init` event and keep it alive here (RAII).
-    let mut _tray = None;
+    let mut _tray: Option<tray_icon::TrayIcon> = None;
     let menu_holder = menu;
 
     event_loop.run(move |event, _target, control_flow| {
@@ -91,12 +97,23 @@ pub fn run() -> anyhow::Result<()> {
                     }
                 }
             }
+            Event::UserEvent(UserEvent::Status(st)) => {
+                let label = st.tray_label();
+                item_status.set_text(&label);
+                if let Some(t) = _tray.as_ref() {
+                    let _ = t.set_tooltip(Some(format!("ShareCursor — {label}")));
+                }
+            }
+            Event::UserEvent(UserEvent::PairStopped) => {
+                item_start.set_enabled(true);
+            }
             Event::UserEvent(UserEvent::Menu(ev)) => {
                 if ev.id == id_quit {
+                    status::publish_disconnected("ShareCursor stopped");
                     *control_flow = ControlFlow::Exit;
                 } else if ev.id == id_start {
-                    if spawn_pair() {
-                        item_status.set_text("ShareCursor — pairing…");
+                    if spawn_pair(stop_proxy.clone()) {
+                        item_status.set_text("○ Searching for peer on LAN…");
                         item_start.set_enabled(false);
                     }
                 } else if ev.id == id_settings {
@@ -126,7 +143,7 @@ static PAIRING_RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// Zero-config auto-pairing in the background (find the peer + connect).
 /// Guarded so repeated clicks or restarts cannot spawn overlapping pair loops.
-fn spawn_pair() -> bool {
+fn spawn_pair(proxy: tao::event_loop::EventLoopProxy<UserEvent>) -> bool {
     if PAIRING_RUNNING
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
@@ -134,11 +151,13 @@ fn spawn_pair() -> bool {
         tracing::debug!("auto-pairing already running; ignoring duplicate start");
         return false;
     }
-    std::thread::spawn(|| {
+    std::thread::spawn(move || {
         if let Err(e) = crate::run::pair() {
             eprintln!("pairing error: {e}");
+            status::publish_error(format!("{e}"));
         }
         PAIRING_RUNNING.store(false, Ordering::SeqCst);
+        let _ = proxy.send_event(UserEvent::PairStopped);
     });
     true
 }
