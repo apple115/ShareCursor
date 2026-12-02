@@ -7,6 +7,22 @@ All notable changes to ShareCursor are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-12-02
+
+### Added
+- **Multi-monitor display enumeration & outer-edge switching** — macOS
+  (CoreGraphics) and Windows (`EnumDisplayMonitors`) now detect all attached
+  physical displays, render them at their true relative positions in Settings,
+  and restrict edge hand-off to the true virtual-desktop outer bounds so
+  internal seams between local displays never misfire.
+- **Real-time connection status in tray & Settings** — `status.toml` + live
+  in-process observer immediately updates the menu bar / system tray (`●
+  Connected`, `○ Searching`, `⚠ Error`) and displays a color-coded live status
+  banner in the Settings window.
+- **Upgraded Settings & Monitor Manager UI** — card-based layout, pairing-code
+  Copy button, live display refresh, green active crossing-seam indicator on
+  the monitor canvas, and restart-needed feedback on Save.
+
 ## [0.6.3] - 2026-12-02
 
 ### Fixed
