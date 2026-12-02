@@ -7,6 +7,24 @@ All notable changes to ShareCursor are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-02
+
+### Fixed
+- **Duplicate global input grabs in auto-pairing and tray** — `capture::attach`
+  now maintains a single process-wide `rdev::grab` thread with an RAII
+  `CaptureGuard`, and `tray.rs` guards `spawn_pair()` against duplicate starts,
+  eliminating competing OS event taps that could lock up mouse/keyboard input.
+- **Mouse freeze when disconnected or before pairing** — input hand-off and
+  suppression are now strictly gated on an active peer session
+  (`Control::connected`), `peer_screen` no longer defaults to a fabricated
+  `(1920, 1080)`, and TCP disconnect immediately resets away state and restores
+  macOS cursor visibility.
+
+### Changed
+- **Architecture & protocol documentation** — updated `docs/ARCHITECTURE.md`,
+  `mintlify/concepts/architecture.mdx`, and `docs/PROTOCOL.md` to match the
+  current symmetric P2P runtime, module map, and protocol v5.
+
 ## [0.6.1] - 2026-10-24
 
 ### Fixed
