@@ -5,7 +5,7 @@
 //! microseconds, so TCP is the right tool (unlike the input path).
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::sync::Arc;
 
 use sharecursor_protocol::crypto::{Handshake, Role, Session};
@@ -74,6 +74,12 @@ impl BulkConn {
             send_ctr: 0,
             recv_ctr: 0,
         })
+    }
+
+    /// Shut down the underlying TCP stream so any blocked reader/writer exits.
+    #[allow(dead_code)]
+    pub fn shutdown(&self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
     }
 
     pub fn send(&mut self, msg: &BulkMsg) -> anyhow::Result<()> {

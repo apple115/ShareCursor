@@ -13,7 +13,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use sharecursor_protocol::crypto::{Role, Session};
 use sharecursor_protocol::{BulkMsg, ClipboardData, Edge, InputEvent, InputMsg};
@@ -73,12 +73,12 @@ mod tests {
         // at y=432 on a 2560×1440 screen.
         assert_eq!(
             entry_point(opposite(Edge::Right), 432, 2560, 1440),
-            (2, 432)
+            (8, 432)
         );
         // Leave BOTTOM at x=1440 → enter TOP at x=1440 on a 1920×1080 screen.
         assert_eq!(
             entry_point(opposite(Edge::Bottom), 1440, 1920, 1080),
-            (1440, 2)
+            (1440, 8)
         );
     }
 }
@@ -98,7 +98,7 @@ use crate::bulk::BulkConn;
 use crate::capture;
 use crate::clipboard;
 use crate::config::Config;
-use crate::control::Control;
+use crate::control::{Control, EDGE_COOLDOWN};
 use crate::discovery;
 use crate::edge::{client_return_span, entry_point, map_to_client, perp_dim, EdgeConfig};
 use crate::filexfer::FileReceiver;
@@ -122,6 +122,15 @@ struct Shared {
     /// Outgoing bulk-channel sender (set once the bulk thread is up) — lets the
     /// pump push a refreshed Hello when the user re-arranges mid-session.
     hello_tx: Arc<Mutex<Option<mpsc::Sender<BulkMsg>>>>,
+    /// Last observed/written `config.toml` mtime so our own `record_peer_*`
+    /// writes never trigger a feedback loop of `reload_arrangement` → `Hello`.
+    cfg_mtime: Arc<Mutex<Option<SystemTime>>>,
+}
+
+fn current_cfg_mtime() -> Option<SystemTime> {
+    std::fs::metadata(Config::default_path())
+        .and_then(|m| m.modified())
+        .ok()
 }
 
 /// Build the shared state from the local config (arrangement may be absent —
@@ -166,6 +175,7 @@ fn build_shared(cfg: &Config) -> Shared {
         peer_screen: Arc::new(Mutex::new(peer_screen)),
         screen: (sw, sh),
         hello_tx: Arc::new(Mutex::new(None)),
+        cfg_mtime: Arc::new(Mutex::new(current_cfg_mtime())),
     }
 }
 
@@ -283,13 +293,15 @@ pub fn pair() -> anyhow::Result<()> {
 /// Persist a peer's reported screen size into our config, so the settings window
 /// can show the real remote resolution. The client reports it on connect (like
 /// Deskflow's DINF message).
-fn record_peer_screen(name: &str, screen: (u32, u32)) {
+fn record_peer_screen(name: &str, screen: (u32, u32), sh: &Shared) {
     let path = Config::default_path();
     if let Ok(mut cfg) = Config::load(&path) {
         if let Some(m) = cfg.machines.iter_mut().find(|m| m.name == name) {
             if m.screen != Some(screen) {
                 m.screen = Some(screen);
-                let _ = cfg.save(&path);
+                if cfg.save(&path).is_ok() {
+                    *sh.cfg_mtime.lock().unwrap() = current_cfg_mtime();
+                }
                 tracing::info!(%name, width = screen.0, height = screen.1, "recorded peer screen size");
             }
         }
@@ -299,12 +311,15 @@ fn record_peer_screen(name: &str, screen: (u32, u32)) {
 /// Persist an adopted arrangement: my machine gets the peer on `my_edge`, the
 /// peer machine gets the reciprocal, and the offset is stored — so the layout
 /// survives restarts even though it was only ever configured on the peer.
-fn record_peer_layout(peer: &str, my_edge: Edge, my_offset: i32) {
+/// Skips writing if the on-disk config already matches, and updates `cfg_mtime`
+/// on save so our own write never triggers a `reload_arrangement` feedback loop.
+fn record_peer_layout(peer: &str, my_edge: Edge, my_offset: i32, sh: &Shared) {
     let path = Config::default_path();
     let Ok(mut cfg) = Config::load(&path) else {
         return;
     };
     let me = cfg.name.clone();
+    let before = cfg.clone();
     let set = |m: &mut crate::config::Machine, e: Edge, n: &str| {
         m.left = None;
         m.right = None;
@@ -326,7 +341,9 @@ fn record_peer_layout(peer: &str, my_edge: Edge, my_offset: i32) {
         }
     }
     cfg.offset = my_offset;
-    let _ = cfg.save(&path);
+    if cfg != before && cfg.save(&path).is_ok() {
+        *sh.cfg_mtime.lock().unwrap() = current_cfg_mtime();
+    }
 }
 
 /// Wire clipboard + file sync onto one (already-encrypted) bulk connection.
@@ -393,12 +410,15 @@ fn serve_bulk(
             }) => {
                 tracing::info!(peer = %name, width = screen.0, height = screen.1, "peer reported its screen size (Hello)");
                 *sh.peer_screen.lock().unwrap() = screen;
-                record_peer_screen(&name, screen);
+                record_peer_screen(&name, screen, &sh);
                 if let Some(their_edge) = edge {
-                    let have_own = sh.border.lock().unwrap().is_some();
-                    if refresh || adopt || !have_own {
-                        let my_edge = opposite(their_edge);
-                        let my_offset = -offset;
+                    let cur_border = *sh.border.lock().unwrap();
+                    let cur_offset = sh.arrangement.lock().unwrap().1;
+                    let have_own = cur_border.is_some();
+                    let my_edge = opposite(their_edge);
+                    let my_offset = -offset;
+                    let changed = cur_border != Some(my_edge) || cur_offset != my_offset;
+                    if (refresh || adopt || !have_own) && changed {
                         *sh.border.lock().unwrap() = Some(my_edge);
                         *sh.arrangement.lock().unwrap() = (
                             EdgeConfig::new(
@@ -411,7 +431,7 @@ fn serve_bulk(
                             ),
                             my_offset,
                         );
-                        record_peer_layout(&name, my_edge, my_offset);
+                        record_peer_layout(&name, my_edge, my_offset, &sh);
                         tracing::info!(
                             ?my_edge,
                             my_offset,
@@ -421,7 +441,8 @@ fn serve_bulk(
                 }
             }
             Ok(_) => {}
-            Err(_) => {
+            Err(e) => {
+                tracing::warn!(error = %e, "bulk channel closed");
                 sh.control.set_connected(false);
                 *sh.hello_tx.lock().unwrap() = None;
                 return Ok(());
@@ -444,9 +465,6 @@ fn run_peer_input(
     let mut injector = crate::emit::Injector::new()?;
     let mut prev_my_away = false;
     let mut idle_ticks: u32 = 0;
-    let mut cfg_mtime = std::fs::metadata(Config::default_path())
-        .and_then(|m| m.modified())
-        .ok();
     let mut cfg_ticks: u32 = 0;
     let mut buf = [0u8; 2048];
     loop {
@@ -459,11 +477,11 @@ fn run_peer_input(
         cfg_ticks += 1;
         if cfg_ticks > 1500 {
             cfg_ticks = 0;
-            let m = std::fs::metadata(Config::default_path())
-                .and_then(|m| m.modified())
-                .ok();
-            if m != cfg_mtime {
-                cfg_mtime = m;
+            let m = current_cfg_mtime();
+            let mut last_m = sh.cfg_mtime.lock().unwrap();
+            if m != *last_m {
+                *last_m = m;
+                drop(last_m);
                 reload_arrangement(cfg_name, sh);
             }
         }
@@ -502,6 +520,7 @@ fn run_peer_input(
                 InputMsg::PointerEnd { pos } => {
                     if control.my_away.swap(false, Ordering::Relaxed) {
                         prev_my_away = false;
+                        control.arm_cooldown(EDGE_COOLDOWN);
                         let border = sh.border.lock().unwrap().unwrap_or(Edge::Right);
                         *control.return_to.lock().unwrap() = pos.map(|p| (border, p));
                         // macOS re-shows + warps in capture; elsewhere warp here.
@@ -512,6 +531,7 @@ fn run_peer_input(
                         }
                         tracing::info!("my pointer came home");
                     } else if control.peer_away.swap(false, Ordering::Relaxed) {
+                        control.arm_cooldown(EDGE_COOLDOWN);
                         *control.host_span.lock().unwrap() = None;
                         tracing::info!("peer reclaimed its pointer");
                     }
@@ -649,24 +669,39 @@ pub fn serve(bind: &str) -> anyhow::Result<()> {
         };
         tracing::info!(%peer_ip, "peer authenticated (encrypted session established)");
 
+        // Give each accepted session its own `Control` and `hello_tx` so a
+        // previous session's dying `serve_bulk` thread can never clear the new
+        // session's `connected` flag.
+        let session_sh = Shared {
+            control: Arc::new(Control::new()),
+            arrangement: sh.arrangement.clone(),
+            border: sh.border.clone(),
+            peer_screen: sh.peer_screen.clone(),
+            screen: sh.screen,
+            hello_tx: Arc::new(Mutex::new(None)),
+            cfg_mtime: sh.cfg_mtime.clone(),
+        };
+
         // Only attach the singleton global capture once a peer is actually
         // authenticated, so local mouse/keyboard can never be swallowed while
         // waiting for a connection. Dropping `_capture_guard` detaches capture
         // and resets `Control` if the session ends.
-        sh.control.set_connected(true);
+        session_sh.control.set_connected(true);
         let (tx, rx) = mpsc::channel();
         let _capture_guard = capture::attach(capture::CaptureSession {
             tx,
-            control: sh.control.clone(),
-            arrangement: sh.arrangement.clone(),
-            screen: sh.screen,
-            peer_screen: sh.peer_screen.clone(),
+            control: session_sh.control.clone(),
+            arrangement: session_sh.arrangement.clone(),
+            screen: session_sh.screen,
+            peer_screen: session_sh.peer_screen.clone(),
         });
 
         // Bulk channel: clipboard/files + Hello exchange (we send ours too, so
-        // the dialer can adopt our arrangement).
-        let hello = my_hello(&cfg.name, &sh, false);
-        let sh_bulk = sh.clone();
+        // the dialer can adopt our arrangement). Keep a clone so we can shut
+        // the socket down cleanly if `run_peer_input` exits first.
+        let bulk_closer = conn.try_clone().ok();
+        let hello = my_hello(&cfg.name, &session_sh, false);
+        let sh_bulk = session_sh.clone();
         std::thread::spawn(move || {
             // Listener only adopts the peer's layout when it has none itself.
             let _ = serve_bulk(conn, Some(hello), sh_bulk, false);
@@ -675,8 +710,11 @@ pub fn serve(bind: &str) -> anyhow::Result<()> {
         // Encrypted UDP input channel for this session.
         let udp = InputChannel::bind(bind_addr, None)?.with_cipher(Arc::new(input_sess));
         udp.set_read_timeout(Some(Duration::from_millis(1)))?;
-        if let Err(e) = run_peer_input(&udp, &rx, &sh, &cfg.name, None) {
+        if let Err(e) = run_peer_input(&udp, &rx, &session_sh, &cfg.name, None) {
             tracing::warn!(error = %e, "input session ended; awaiting a new peer");
+        }
+        if let Some(c) = bulk_closer {
+            c.shutdown();
         }
     }
 }

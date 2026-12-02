@@ -14,8 +14,13 @@
 
 use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use sharecursor_protocol::Edge;
+
+/// Brief cooldown after a pointer returns home or a visitor leaves, preventing
+/// immediate border jitter / ping-pong bounce-backs (1-2 ms double crossings).
+pub const EDGE_COOLDOWN: Duration = Duration::from_millis(300);
 
 /// Shared, thread-safe control state.
 pub struct Control {
@@ -43,6 +48,8 @@ pub struct Control {
     /// edge before a return-crossing is allowed — otherwise it bounces straight
     /// back out (jitter/ping-pong at the border).
     pub host_armed: AtomicBool,
+    /// Do not start a new outgoing edge hand-off until this instant has passed.
+    cooldown_until: Mutex<Option<Instant>>,
 }
 
 impl Control {
@@ -56,7 +63,21 @@ impl Control {
             send_peer_home: Mutex::new(None),
             host_span: Mutex::new(None),
             host_armed: AtomicBool::new(false),
+            cooldown_until: Mutex::new(None),
         }
+    }
+
+    /// Arm the edge-crossing cooldown for `dur`.
+    pub fn arm_cooldown(&self, dur: Duration) {
+        *self.cooldown_until.lock().unwrap() = Some(Instant::now() + dur);
+    }
+
+    /// True while inside the post-crossing cooldown window.
+    pub fn in_cooldown(&self) -> bool {
+        self.cooldown_until
+            .lock()
+            .unwrap()
+            .is_some_and(|until| Instant::now() < until)
     }
 
     /// Whether a peer session is currently connected.
@@ -77,6 +98,7 @@ impl Control {
             *self.return_to.lock().unwrap() = None;
             *self.send_peer_home.lock().unwrap() = None;
             *self.host_span.lock().unwrap() = None;
+            *self.cooldown_until.lock().unwrap() = None;
         }
     }
 }

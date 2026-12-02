@@ -69,11 +69,12 @@ pub fn entry_point(edge: Edge, perp: i32, w: u32, h: u32) -> (i32, i32) {
     let (wi, hi) = (w as i32, h as i32);
     let py = perp.clamp(0, hi - 1);
     let px = perp.clamp(0, wi - 1);
+    const INSET: i32 = 8;
     match edge {
-        Edge::Left => (2, py),
-        Edge::Right => (wi - 3, py),
-        Edge::Top => (px, 2),
-        Edge::Bottom => (px, hi - 3),
+        Edge::Left => (INSET.min(wi - 1), py),
+        Edge::Right => ((wi - 1 - INSET).max(0), py),
+        Edge::Top => (px, INSET.min(hi - 1)),
+        Edge::Bottom => (px, (hi - 1 - INSET).max(0)),
     }
 }
 
@@ -156,11 +157,11 @@ mod tests {
     #[test]
     fn entry_point_lands_on_the_right_edge() {
         // Enter the LEFT edge 400px down an 800px-tall screen.
-        assert_eq!(entry_point(Edge::Left, 400, 1000, 800), (2, 400));
+        assert_eq!(entry_point(Edge::Left, 400, 1000, 800), (8, 400));
         // Enter the BOTTOM edge 250px across a 1000px-wide screen.
-        assert_eq!(entry_point(Edge::Bottom, 250, 1000, 800), (250, 797));
+        assert_eq!(entry_point(Edge::Bottom, 250, 1000, 800), (250, 791));
         // Out-of-range perp is clamped onto the screen.
-        assert_eq!(entry_point(Edge::Left, 5000, 1000, 800), (2, 799));
+        assert_eq!(entry_point(Edge::Left, 5000, 1000, 800), (8, 799));
     }
 
     #[test]

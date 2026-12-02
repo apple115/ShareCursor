@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use rdev::{Event, EventType};
 use sharecursor_protocol::{Edge, InputEvent, MouseButton};
 
-use crate::control::Control;
+use crate::control::{Control, EDGE_COOLDOWN};
 use crate::edge::EdgeConfig;
 use crate::keymap;
 
@@ -206,6 +206,8 @@ fn run_singleton() -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     let was_active = AtomicBool::new(false);
     #[cfg(target_os = "macos")]
+    let awaiting_warp = AtomicBool::new(false);
+    #[cfg(target_os = "macos")]
     mac_cursor::zero_suppression();
     // Reliable escape hotkey: BOTH Shift keys held together toggles control.
     // Works on every keyboard and (unlike F12 on macOS, which is a media key)
@@ -218,11 +220,13 @@ fn run_singleton() -> anyhow::Result<()> {
         if control.my_away.load(Ordering::Relaxed) {
             // Reclaim my pointer (the pump tells the peer with PointerEnd None).
             control.my_away.store(false, Ordering::Relaxed);
+            control.arm_cooldown(EDGE_COOLDOWN);
             *control.return_to.lock().unwrap() = None;
             tracing::info!("pointer reclaimed (hotkey)");
         } else if control.peer_away.load(Ordering::Relaxed) {
             // Send the visiting pointer home (centre-ish).
             control.peer_away.store(false, Ordering::Relaxed);
+            control.arm_cooldown(EDGE_COOLDOWN);
             *control.send_peer_home.lock().unwrap() = Some(i32::MAX); // MAX = centre
             tracing::info!("visiting pointer sent home (hotkey)");
         } else if control.is_connected() {
@@ -334,10 +338,11 @@ fn run_singleton() -> anyhow::Result<()> {
                             });
                         if ok {
                             control.peer_away.store(false, Ordering::Relaxed);
+                            control.arm_cooldown(EDGE_COOLDOWN);
                             *control.send_peer_home.lock().unwrap() = Some(perp);
                             tracing::info!(?edge, perp, "visiting pointer crossed home");
                         }
-                    } else {
+                    } else if !control.in_cooldown() {
                         // My pointer leaves — only where the two screens genuinely
                         // overlap. `crossing_allowed` also rejects stale/partial
                         // layout data (zero screen sizes, degenerate overlap
@@ -363,8 +368,10 @@ fn run_singleton() -> anyhow::Result<()> {
             if is_active && !was {
                 mac_cursor::hide_cursor();
                 mac_cursor::warp_to(cx, cy);
+                awaiting_warp.store(true, Ordering::Relaxed);
                 *last_pos.lock().unwrap() = Some((cx, cy));
             } else if !is_active && was {
+                awaiting_warp.store(false, Ordering::Relaxed);
                 mac_cursor::show_cursor();
                 // Re-place our cursor where the client crossed back, so it
                 // returns at the matching spot (not the centre).
@@ -387,24 +394,43 @@ fn run_singleton() -> anyhow::Result<()> {
                     let mut lp = last_pos.lock().unwrap();
                     if is_active {
                         let _ = (x, y); // event position is stale; we query live
-                                        // Deskflow technique: read the LIVE cursor position, warp
-                                        // it back to centre every move, and forward the delta.
-                                        // The warp only takes effect because we RETURN the
-                                        // mouse-move event below (never suppress it on macOS).
                         let (mx, my) = mac_cursor::current_pos();
-                        let (px, py) = (*lp).unwrap_or((mx, my));
-                        let dx = (mx - px).round() as i32;
-                        let dy = (my - py).round() as i32;
-                        // Skip no-motion and the post-warp "already at centre" event.
-                        if (dx == 0 && dy == 0) || ((mx - cx).abs() < 1.0 && (my - cy).abs() < 1.0)
-                        {
-                            *lp = Some((mx, my));
+                        // After a warp to centre, ignore any pre-warp stale
+                        // readings until the cursor actually lands near centre.
+                        if awaiting_warp.load(Ordering::Relaxed) {
+                            let near_center = (mx - cx).abs() < 150.0 && (my - cy).abs() < 150.0;
+                            if near_center {
+                                awaiting_warp.store(false, Ordering::Relaxed);
+                                *lp = Some((mx, my));
+                            }
                             None
                         } else {
-                            mac_cursor::warp_to(cx, cy);
-                            *lp = Some((cx, cy));
-                            // Drop warp-artifact motions (~ centre-to-edge).
-                            if (dx.abs() as f64) > cx - 10.0 || (dy.abs() as f64) > cy - 10.0 {
+                            let (px, py) = (*lp).unwrap_or((mx, my));
+                            let dx = (mx - px).round() as i32;
+                            let dy = (my - py).round() as i32;
+                            // Only warp back to centre when the hidden cursor
+                            // approaches a screen edge — NOT on every single
+                            // pixel move. Continuous warping breaks macOS
+                            // long-press/drag smoothness and drops sub-pixel
+                            // motion.
+                            let margin = 100.0_f64.min(cx / 2.0).min(cy / 2.0);
+                            let near_edge = mx < margin
+                                || mx > (screen.0 as f64 - margin)
+                                || my < margin
+                                || my > (screen.1 as f64 - margin);
+                            if near_edge {
+                                mac_cursor::warp_to(cx, cy);
+                                awaiting_warp.store(true, Ordering::Relaxed);
+                                *lp = Some((cx, cy));
+                            } else if dx != 0 || dy != 0 {
+                                // Advance by the exact integer delta emitted so
+                                // sub-pixel motion accumulates cleanly.
+                                *lp = Some((px + dx as f64, py + dy as f64));
+                            }
+                            if (dx == 0 && dy == 0)
+                                || (dx.abs() as f64) > cx - 10.0
+                                || (dy.abs() as f64) > cy - 10.0
+                            {
                                 None
                             } else {
                                 Some(InputEvent::MouseMove { dx, dy })
