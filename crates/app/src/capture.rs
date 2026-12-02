@@ -11,9 +11,9 @@
 //! rdev reports **absolute** cursor positions; we convert to relative deltas so
 //! the client's cursor tracks motion without coupling to screen geometry.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rdev::{Event, EventType};
 use sharecursor_protocol::{Edge, InputEvent, MouseButton};
@@ -107,7 +107,12 @@ mod mac_cursor {
             }
         }
     }
+    static CURSOR_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
     pub fn hide_cursor() {
+        if CURSOR_HIDDEN.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         set_bg_cursor_property();
         unsafe {
             CGDisplayHideCursor(CGMainDisplayID());
@@ -115,6 +120,9 @@ mod mac_cursor {
         }
     }
     pub fn show_cursor() {
+        if !CURSOR_HIDDEN.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         set_bg_cursor_property();
         unsafe {
             CGDisplayShowCursor(CGMainDisplayID());
@@ -123,36 +131,88 @@ mod mac_cursor {
     }
 }
 
-/// Start capturing in the current thread. Blocks until the grab loop errors.
-/// Captured [`InputEvent`]s are sent on `tx` only while `active` is set.
+/// Active peer session currently attached to the process-wide capture thread.
+pub struct CaptureSession {
+    pub tx: Sender<InputEvent>,
+    pub control: Arc<Control>,
+    pub arrangement: Arc<Mutex<(EdgeConfig, i32)>>,
+    pub screen: (u32, u32),
+    pub peer_screen: Arc<Mutex<(u32, u32)>>,
+}
+
+static ACTIVE_SESSION: OnceLock<Mutex<Option<Arc<CaptureSession>>>> = OnceLock::new();
+static CAPTURE_STARTED: AtomicBool = AtomicBool::new(false);
+
+fn session_slot() -> &'static Mutex<Option<Arc<CaptureSession>>> {
+    ACTIVE_SESSION.get_or_init(|| Mutex::new(None))
+}
+
+fn active_session() -> Option<Arc<CaptureSession>> {
+    session_slot().lock().unwrap().clone()
+}
+
+/// RAII handle keeping a [`CaptureSession`] attached to the singleton global
+/// input grab. Dropping the guard detaches the session, resets `Control` to
+/// disconnected/local, and restores cursor visibility on macOS.
+pub struct CaptureGuard {
+    session: Arc<CaptureSession>,
+}
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        self.session.control.set_connected(false);
+        let mut slot = session_slot().lock().unwrap();
+        if slot
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &self.session))
+        {
+            *slot = None;
+        }
+        drop(slot);
+        #[cfg(target_os = "macos")]
+        mac_cursor::show_cursor();
+    }
+}
+
+/// Attach `session` to the process-wide `rdev::grab` thread, spawning that
+/// thread at most once per process.
 ///
-/// `edges` enables automatic hand-off: when control is local and the cursor
-/// reaches a bordered screen edge, control flips to the client automatically.
-pub fn run(
-    tx: Sender<InputEvent>,
-    control: Arc<Control>,
-    arrangement: Arc<Mutex<(EdgeConfig, i32)>>,
-    screen: (u32, u32),
-    peer_screen: Arc<Mutex<(u32, u32)>>,
-) -> anyhow::Result<()> {
-    #[cfg(not(target_os = "macos"))]
-    let _ = screen;
+/// Running a single global grab avoids competing OS event taps (which used to
+/// happen when `pair()` ran both `serve()` and `connect()`, or across reconnect
+/// retries) and ensures local input is never swallowed when no peer is active.
+pub fn attach(session: CaptureSession) -> CaptureGuard {
+    let session = Arc::new(session);
+    *session_slot().lock().unwrap() = Some(session.clone());
+
+    if CAPTURE_STARTED
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        std::thread::spawn(|| {
+            if let Err(e) = run_singleton() {
+                tracing::error!(error = %e, "capture thread stopped");
+                CAPTURE_STARTED.store(false, Ordering::SeqCst);
+            }
+        });
+    }
+
+    CaptureGuard { session }
+}
+
+/// Start the single process-wide `rdev::grab` loop. Blocks until it errors.
+fn run_singleton() -> anyhow::Result<()> {
     // grab's callback is `Fn` (not `FnMut`) so mutable state lives behind locks.
     let last_pos: Mutex<Option<(f64, f64)>> = Mutex::new(None);
-    // macOS: screen centre we warp the hidden cursor back to, and a transition
-    // tracker so we (un)hide the cursor only when control changes.
     #[cfg(target_os = "macos")]
-    let (cx, cy) = (screen.0 as f64 / 2.0, screen.1 as f64 / 2.0);
-    #[cfg(target_os = "macos")]
-    let was_active = std::sync::atomic::AtomicBool::new(false);
+    let was_active = AtomicBool::new(false);
     #[cfg(target_os = "macos")]
     mac_cursor::zero_suppression();
     // Reliable escape hotkey: BOTH Shift keys held together toggles control.
     // Works on every keyboard and (unlike F12 on macOS, which is a media key)
     // is captured reliably by rdev. This is the "get me unstuck" combo.
-    let lshift = std::sync::atomic::AtomicBool::new(false);
-    let rshift = std::sync::atomic::AtomicBool::new(false);
-    let combo_done = std::sync::atomic::AtomicBool::new(false);
+    let lshift = AtomicBool::new(false);
+    let rshift = AtomicBool::new(false);
+    let combo_done = AtomicBool::new(false);
 
     let toggle = move |control: &Control| {
         if control.my_away.load(Ordering::Relaxed) {
@@ -165,15 +225,42 @@ pub fn run(
             control.peer_away.store(false, Ordering::Relaxed);
             *control.send_peer_home.lock().unwrap() = Some(i32::MAX); // MAX = centre
             tracing::info!("visiting pointer sent home (hotkey)");
-        } else {
+        } else if control.is_connected() {
             // Push my pointer to the peer (no edge → enter at their centre).
             *control.entry.lock().unwrap() = None;
             control.my_away.store(true, Ordering::Relaxed);
             tracing::info!("pointer pushed to peer (hotkey)");
+        } else {
+            tracing::debug!("ignoring toggle hotkey while no peer is connected");
         }
     };
 
     let callback = move |event: Event| -> Option<Event> {
+        let Some(session) = active_session() else {
+            #[cfg(target_os = "macos")]
+            if was_active.swap(false, Ordering::Relaxed) {
+                mac_cursor::show_cursor();
+                *last_pos.lock().unwrap() = None;
+            }
+            return Some(event);
+        };
+
+        let control = &session.control;
+        let connected = control.is_connected();
+        if !connected {
+            control.my_away.store(false, Ordering::Relaxed);
+            #[cfg(target_os = "macos")]
+            if was_active.swap(false, Ordering::Relaxed) {
+                mac_cursor::show_cursor();
+                *last_pos.lock().unwrap() = None;
+            }
+            return Some(event);
+        }
+
+        let screen = session.screen;
+        #[cfg(target_os = "macos")]
+        let (cx, cy) = (screen.0 as f64 / 2.0, screen.1 as f64 / 2.0);
+
         // --- Reliable both-Shift escape combo (does not swallow the keys, so
         //     capitals still work when typing on the remote). ---
         match event.event_type {
@@ -193,13 +280,13 @@ pub fn run(
             && rshift.load(Ordering::Relaxed)
             && !combo_done.swap(true, Ordering::Relaxed)
         {
-            toggle(&control);
+            toggle(control);
         }
 
         // F12 also toggles (works well on Windows where it's a real F-key).
         if let EventType::KeyPress(k) = event.event_type {
             if k == TOGGLE_KEY {
-                toggle(&control);
+                toggle(control);
                 return None;
             }
         }
@@ -231,7 +318,7 @@ pub fn run(
                     }
                 }
                 // Arrangement is LIVE: it may arrive/change via the peer's Hello.
-                let (edges, offset) = *arrangement.lock().unwrap();
+                let (edges, offset) = *session.arrangement.lock().unwrap();
                 if let Some(edge) = edges.hit(xi, yi) {
                     // Position along the edge (this-screen coordinates).
                     let perp = match edge {
@@ -256,7 +343,7 @@ pub fn run(
                         // layout data (zero screen sizes, degenerate overlap
                         // spans) so the cursor can never get stuck "away" on an
                         // arrangement that doesn't exist.
-                        let peer = *peer_screen.lock().unwrap();
+                        let peer = *session.peer_screen.lock().unwrap();
                         if crate::edge::crossing_allowed(screen, peer, edge, perp, offset) {
                             *control.entry.lock().unwrap() = Some((edge, perp));
                             control.my_away.store(true, Ordering::Relaxed);
@@ -267,7 +354,7 @@ pub fn run(
             }
         }
 
-        let is_active = control.my_away.load(Ordering::Relaxed);
+        let is_active = control.is_connected() && control.my_away.load(Ordering::Relaxed);
 
         // macOS: on control changes, hide/show the local cursor and recentre it.
         #[cfg(target_os = "macos")]
@@ -368,7 +455,7 @@ pub fn run(
 
         if is_active {
             if let Some(ev) = mapped {
-                let _ = tx.send(ev);
+                let _ = session.tx.send(ev);
             }
             // macOS: mouse-move MUST pass through so the re-centre warp is
             // honoured by the window server (Deskflow does the same); everything

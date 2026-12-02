@@ -1,6 +1,6 @@
 ---
 title: "Architecture"
-description: "ShareCursor's dual-channel design: UDP for low-latency input, TCP for reliable clipboard and files — and how a keypress reaches the other machine."
+description: "ShareCursor's symmetric P2P, dual-channel design: UDP for low-latency input, TCP for reliable clipboard, layout sync, and files."
 icon: "diagram-project"
 ---
 
@@ -24,32 +24,36 @@ icon: "diagram-project"
   </Step>
 </Steps>
 
-## The big picture
+## The big picture (symmetric P2P)
+
+At runtime both machines are **symmetric** (ShareMouse-style): each peer runs
+the same input capture, injection, and bulk-sync pipeline. "Server" (`serve`)
+and "Client" (`connect`) only determine which side listens on TCP vs. dials;
+`pair` discovers the peer over mDNS and breaks the tie deterministically by
+`device_id`.
 
 ```text
-        SERVER (has the physical keyboard & mouse)      CLIENT (receives input)
-   ┌──────────────────────────────────────┐        ┌──────────────────────────────┐
-   │ capture (rdev grab)                    │        │ emit (enigo)                 │
-   │   captures + can SWALLOW local input   │        │   injects received events    │
-   │        │                               │        │        ▲                     │
-   │        ▼  coalesced per tick           │  UDP   │        │                     │
-   │   InputChannel ───────────────────────────────► │   InputChannel              │
-   │   (encrypted, seq-numbered)            │ input  │   (decrypts, applies)        │
-   │                                        │        │   cursor.rs tracks position  │
-   │   Control (active? entry edge)         │◄────── │   → sends Leave to return    │
-   ├────────────────────────────────────────┤  TCP   ├──────────────────────────────┤
-   │ clipboard.rs (arboard) ─┐              │  bulk  │  ┌─ clipboard.rs (arboard)   │
-   │ filexfer.rs (chunks)  ──┼─ BulkConn ───────────────┼─ filexfer.rs (received/)  │
-   │                         └ (encrypted)  │        │  └                           │
-   └────────────────────────────────────────┘        └──────────────────────────────┘
-                 ▲ mDNS advertise                             ▲ mDNS discover
+         PEER A (listener or dialer)                   PEER B (dialer or listener)
+   ┌────────────────────────────────────────┐     ┌────────────────────────────────────────┐
+   │ capture.rs (singleton rdev::grab)      │     │ capture.rs (singleton rdev::grab)      │
+   │   attaches only while peer connected   │     │   attaches only while peer connected   │
+   │   swallows local input when my_away    │     │   swallows local input when my_away    │
+   │        │               ▲               │     │        │               ▲               │
+   │        ▼ mpsc          │ Control       │     │        ▼ mpsc          │ Control       │
+   │   run_peer_input ◄─────┴──► emit.rs    │ UDP │   run_peer_input ◄─────┴──► emit.rs    │
+   │   (InputChannel, encrypted UDP) ◄──────┼─────┼──────► (InputChannel, encrypted UDP)   │
+   ├────────────────────────────────────────┤ TCP ├────────────────────────────────────────┤
+   │ clipboard.rs / filexfer.rs / Hello ────┼─────┼──── clipboard.rs / filexfer.rs / Hello │
+   │   (BulkConn, encrypted TCP)            │     │       (BulkConn, encrypted TCP)        │
+   └────────────────────────────────────────┘     └────────────────────────────────────────┘
+                 ▲ mDNS advertise / browse                     ▲ mDNS advertise / browse
 ```
 
 ## Why two channels?
 
 Input and bulk data have opposite requirements:
 
-| | Input (mouse/keys) | Bulk (clipboard/files) |
+| | Input (mouse/keys) | Bulk (clipboard/files/Hello) |
 |---|---|---|
 | Needs | lowest latency | reliable, ordered delivery |
 | Tolerates loss? | yes (next move supersedes) | no |
@@ -65,7 +69,7 @@ Keeping them separate is the single most important latency decision — see
 ```text
 crates/
   protocol/   # shared, dependency-light: wire types + crypto. No OS calls.
-  app/        # the binary: transport, capture/emit, features, CLI, tray.
+  app/        # the binary: transport, capture/emit, features, CLI, tray, GUI.
 ```
 
 `protocol` is deliberately tiny and platform-agnostic so it can be unit-tested
@@ -74,71 +78,77 @@ touches the OS or the network.
 
 ## Module map (`crates/app/src`)
 
-| Module | Responsibility | Native? |
-|---|---|:---:|
-| `main.rs` | CLI parsing (clap); dispatch; no-arg → tray | — |
-| `transport.rs` | UDP `InputChannel`: framing, seq numbers, encryption | — |
-| `bench.rs` | Loopback latency benchmark (the primary metric) | — |
-| `bulk.rs` | TCP `BulkConn`: length-prefixed frames, handshake, encryption | — |
-| `filexfer.rs` | Chunked file send + reassembly (`received/`) | — |
-| `config.rs` | TOML settings + monitor manager (machine/edge layout) | — |
-| `edge.rs` | Server-side screen-edge hit detection | — |
-| `cursor.rs` | Client-side cursor integration for auto-return | — |
-| `control.rs` | Shared control state (active? entry edge) | — |
-| `capture.rs` | `rdev` global grab: capture + suppress local input | Yes |
-| `emit.rs` | `enigo` input injection | Yes |
-| `keymap.rs` | rdev ⇄ portable `Key` ⇄ enigo translation | Yes |
-| `clipboard.rs` | Bidirectional clipboard sync (text + image) | Yes |
-| `discovery.rs` | mDNS advertise/browse | Yes |
-| `run.rs` | Wires everything into `serve` / `connect` loops | Yes |
-| `tray.rs` | Menu-bar / system-tray GUI (`tray` feature) | Yes, plus `tray` |
+| Module | Responsibility | Feature |
+|---|---|---|
+| `main.rs` | CLI parsing (`clap`); dispatch; no-arg → tray | core |
+| `transport.rs` | UDP `InputChannel`: framing, seq numbers, encryption | core |
+| `bench.rs` | Loopback latency benchmark (the primary metric) | core |
+| `bulk.rs` | TCP `BulkConn`: length-prefixed frames, handshake, encryption | core |
+| `filexfer.rs` | Chunked file send + reassembly (`received/`) | core |
+| `config.rs` | TOML settings + monitor manager (machine/edge layout + `offset`) | core |
+| `edge.rs` | Screen-edge hit detection, overlap validation, coordinate mapping | core |
+| `control.rs` | Shared symmetric control state (`connected`, `my_away`, `peer_away`) | core |
+| `capture.rs` | Process-wide singleton `rdev::grab` + RAII `CaptureGuard` | `native` |
+| `emit.rs` | `enigo` input injection + Mac `Cmd` ⇄ Windows `Ctrl` swap | `native` |
+| `keymap.rs` | `rdev` ⇄ portable `Key` ⇄ `enigo` translation | `native` |
+| `clipboard.rs` | Bidirectional clipboard sync (text + image) | `native` |
+| `discovery.rs` | mDNS advertise/browse | `native` |
+| `run.rs` | Wires `pair` / `serve` / `connect`, `run_peer_input`, `serve_bulk` | `native` |
+| `service.rs` | Login service installation (macOS LaunchAgent / Windows `Run`) | `native` |
+| `tray.rs` | Menu-bar / system-tray GUI (`tao` + `tray-icon`) | `tray` |
+| `gui.rs` | Visual settings & monitor-arrangement window (`eframe`/`egui`) | `gui` |
 
-Non-native modules build and test with `--no-default-features`, which is what CI
-uses for fast, permissionless unit tests.
+Core modules build and test with `--no-default-features`, which CI uses for
+fast, permissionless unit tests.
 
 ## Feature flags
 
 | Flag | Pulls in | Purpose |
 |---|---|---|
-| `native` (default) | enigo, rdev, arboard, mdns-sd | real input/clipboard/discovery |
-| `tray` | native + tray-icon, tao | the GUI menu-bar/tray app |
+| `native` (default) | `enigo`, `rdev`, `arboard`, `mdns-sd` | real input/clipboard/discovery |
+| `tray` | `native` + `tray-icon`, `tao` | the GUI menu-bar/tray app |
+| `gui` | `native` + `eframe` | visual settings & monitor-arrangement window |
 
-The layering keeps the **testable core** (transport, protocol, crypto, config,
-edge, cursor, file framing) free of any display or OS-permission dependency —
-that's why 23 unit tests run headlessly in CI.
-
-## How a keypress reaches the other machine
+## How input reaches the peer
 
 <Steps>
+  <Step title="Connect & attach singleton capture">
+    After the TCP X25519+PSK handshake succeeds, the peer sets
+    `control.set_connected(true)` and attaches a `CaptureSession` to the
+    process-wide singleton `rdev::grab` thread. While disconnected, all local
+    input passes straight through untouched.
+  </Step>
   <Step title="Capture & swallow">
-    `capture.rs` (rdev grab) sees the key. If control is on the client, it maps
-    the native key to a portable `Key`, forwards it, and **swallows** it locally.
+    When `my_away` is set, `capture.rs` translates native events into portable
+    `InputEvent`s, sends them over an `mpsc` channel, and suppresses local
+    input (hiding and re-centring the cursor on macOS).
   </Step>
   <Step title="Coalesce & seal">
-    `run.rs::run_server_input` coalesces the tick's events into one
-    `InputMsg::Events`, and `transport.rs` seals + sends it over UDP.
+    `run.rs::run_peer_input` coalesces the tick's events into one
+    `InputMsg::Events` batch, and `transport.rs` seals + sends it over UDP.
   </Step>
-  <Step title="Decrypt & de-dup">
-    On the client, `transport.rs` decrypts, drops stragglers by sequence number,
-    and hands the batch to `run.rs::connect`.
-  </Step>
-  <Step title="Inject & track">
-    `emit.rs` injects each event with enigo. `cursor.rs` integrates mouse deltas;
-    if the cursor crosses back over the border edge it sends `InputMsg::Leave`.
+  <Step title="Decrypt & inject">
+    On the peer, `transport.rs` decrypts, drops out-of-order `Events` packets by
+    sequence number, and `emit.rs` injects each event with `enigo`.
   </Step>
 </Steps>
 
-## Control handoff (the "KVM" part)
+## Control handoff & disconnect safety
 
-Two ways control moves from server to client:
+Two ways control moves between peers (gated on `control.is_connected()`):
 
-- **Automatic edge switch:** `edge.rs` detects the server cursor hitting a
-  bordered screen edge (from the monitor-manager layout) → `Control.active = true`
-  and the entry position is recorded.
-- **F12 hotkey:** manual toggle, always available as a fallback.
+- **Automatic edge switch:** `edge.rs` validates that the cursor hit a bordered
+  edge inside a real overlap span (`crossing_allowed`) → `capture.rs` sets
+  `my_away = true` and `run_peer_input` sends `InputMsg::PointerEnter`.
+- **Hotkeys:** Holding **both Shift keys** (`LShift + RShift`) or pressing
+  **F12** toggles or reclaims control.
 
-Return is symmetric: the client's `cursor.rs` detects the cursor crossing back
-and sends `Leave`; the server clears `active`. See [Decision #7](/develop/decisions).
+Return is symmetric: once the visiting pointer (`peer_away`) moves inward past
+the arming margin and crosses back through its entry edge, the host clears
+`peer_away` and sends `InputMsg::PointerEnd`. If the TCP bulk channel drops,
+`control.set_connected(false)` immediately resets all away state and drops
+`CaptureGuard` so local mouse/keyboard control and cursor visibility are
+restored automatically.
 
 ## Next
 

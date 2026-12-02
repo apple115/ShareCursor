@@ -158,7 +158,7 @@ fn build_shared(cfg: &Config) -> Shared {
         .iter()
         .find(|m| m.name != cfg.name)
         .and_then(|m| m.screen)
-        .unwrap_or((1920, 1080));
+        .unwrap_or((0, 0));
     Shared {
         control: Arc::new(Control::new()),
         arrangement: Arc::new(Mutex::new((edges, cfg.offset))),
@@ -264,10 +264,11 @@ pub fn pair() -> anyhow::Result<()> {
             if my_id > pid {
                 tracing::info!(%peer, %addr, "paired — dialing");
                 loop {
-                    if let Err(e) = connect(Some(&addr.to_string())) {
-                        tracing::warn!(error = %e, "connect failed; retrying in 2s");
-                        std::thread::sleep(Duration::from_secs(2));
+                    match connect(Some(&addr.to_string())) {
+                        Ok(()) => tracing::info!("peer disconnected; reconnecting in 2s"),
+                        Err(e) => tracing::warn!(error = %e, "connect failed; retrying in 2s"),
                     }
+                    std::thread::sleep(Duration::from_secs(2));
                 }
             }
             tracing::info!(%peer, "paired — the peer will connect to us");
@@ -420,7 +421,11 @@ fn serve_bulk(
                 }
             }
             Ok(_) => {}
-            Err(_) => return Ok(()),
+            Err(_) => {
+                sh.control.set_connected(false);
+                *sh.hello_tx.lock().unwrap() = None;
+                return Ok(());
+            }
         }
     }
 }
@@ -445,6 +450,10 @@ fn run_peer_input(
     let mut cfg_ticks: u32 = 0;
     let mut buf = [0u8; 2048];
     loop {
+        if !control.is_connected() {
+            tracing::info!("peer disconnected; ending input session");
+            return Ok(());
+        }
         // "Connect first, arrange after": watch the config; when the settings
         // window saves, reload the arrangement live + push it to the peer.
         cfg_ticks += 1;
@@ -618,20 +627,6 @@ pub fn serve(bind: &str) -> anyhow::Result<()> {
 
     let sh = build_shared(&cfg);
 
-    // Capture runs once, globally. Both peers capture their own input.
-    let (tx, rx) = mpsc::channel();
-    {
-        let c = sh.control.clone();
-        let arr = sh.arrangement.clone();
-        let ps = sh.peer_screen.clone();
-        let screen = sh.screen;
-        std::thread::spawn(move || {
-            if let Err(e) = capture::run(tx, c, arr, screen, ps) {
-                tracing::error!(error = %e, "capture thread stopped");
-            }
-        });
-    }
-
     // Advertise over mDNS so peers can find us without an IP.
     let my_id = Config::ensure_device_id(&Config::default_path());
     let _advert = discovery::advertise(&cfg.name, bind_addr.port(), &my_id)
@@ -653,6 +648,20 @@ pub fn serve(bind: &str) -> anyhow::Result<()> {
             }
         };
         tracing::info!(%peer_ip, "peer authenticated (encrypted session established)");
+
+        // Only attach the singleton global capture once a peer is actually
+        // authenticated, so local mouse/keyboard can never be swallowed while
+        // waiting for a connection. Dropping `_capture_guard` detaches capture
+        // and resets `Control` if the session ends.
+        sh.control.set_connected(true);
+        let (tx, rx) = mpsc::channel();
+        let _capture_guard = capture::attach(capture::CaptureSession {
+            tx,
+            control: sh.control.clone(),
+            arrangement: sh.arrangement.clone(),
+            screen: sh.screen,
+            peer_screen: sh.peer_screen.clone(),
+        });
 
         // Bulk channel: clipboard/files + Hello exchange (we send ours too, so
         // the dialer can adopt our arrangement).
@@ -706,20 +715,18 @@ pub fn connect(server: Option<&str>) -> anyhow::Result<()> {
 
     let sh = build_shared(&cfg);
 
-    // SYMMETRIC: the dialer captures its own input too — both machines' mice
-    // and keyboards work, whichever you grab (ShareMouse-style).
+    // SYMMETRIC: the dialer attaches to the process-wide singleton capture
+    // once authenticated. Dropping `_capture_guard` detaches it cleanly on
+    // disconnect or reconnect.
+    sh.control.set_connected(true);
     let (tx, rx) = mpsc::channel();
-    {
-        let c = sh.control.clone();
-        let arr = sh.arrangement.clone();
-        let ps = sh.peer_screen.clone();
-        let screen = sh.screen;
-        std::thread::spawn(move || {
-            if let Err(e) = capture::run(tx, c, arr, screen, ps) {
-                tracing::error!(error = %e, "capture thread stopped");
-            }
-        });
-    }
+    let _capture_guard = capture::attach(capture::CaptureSession {
+        tx,
+        control: sh.control.clone(),
+        arrangement: sh.arrangement.clone(),
+        screen: sh.screen,
+        peer_screen: sh.peer_screen.clone(),
+    });
 
     // Bulk channel: clipboard/files + Hello exchange. The dialer adopts the
     // listener's arrangement, so you only configure the layout on one machine.

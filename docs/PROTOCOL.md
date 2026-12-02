@@ -4,7 +4,7 @@ All types live in `crates/protocol/src/lib.rs`. Encoding is
 [postcard](https://docs.rs/postcard) — a compact, `serde`-based binary format
 chosen because it is small and fast (important on the input hot path).
 
-**Versioning:** `PROTOCOL_VERSION` (currently `1`). Bump it on any breaking wire
+**Versioning:** `PROTOCOL_VERSION` (currently `5`). Bump it on any breaking wire
 change and document the change here. The handshake exchanges versions so peers
 can refuse mismatches in the future.
 
@@ -29,8 +29,14 @@ blocking — the reason we use UDP). Control/ping messages bypass this check.
 ```
 enum InputMsg {
     Events(Vec<InputEvent>),   // a coalesced tick of input
-    Enter { edge: Edge, entry: f32 },  // server → client: you have control
-    Leave,                     // either direction: control returns to server
+    PointerEnter {             // symmetric: sender's pointer arrives on peer's screen
+        edge: Edge,            // entry edge in receiver's frame
+        pos: i32,              // perpendicular pixel in receiver's coordinates
+        span: (i32, i32),      // inclusive return-crossing span along `edge`
+    },
+    PointerEnd {               // symmetric: away-state ends
+        pos: Option<i32>,      // return pixel in receiver's frame, or None (hotkey)
+    },
     Ping { nonce: u64, echo_nanos: u64 },
     Pong { nonce: u64, echo_nanos: u64 },
 }
@@ -66,8 +72,15 @@ a huge allocation).
 ### `BulkMsg`
 ```
 enum BulkMsg {
-    Hello { version: u16, name: String, screen: (u32,u32) },  // reserved
-    Welcome { version: u16, name: String },                   // reserved
+    Hello {
+        version: u16,
+        name: String,
+        screen: (u32, u32),
+        edge: Option<Edge>,
+        offset: i32,
+        refresh: bool,
+    },
+    Welcome { version: u16, name: String },
     Clipboard(ClipboardData),
     FileBegin { id: u64, name: String, size: u64 },
     FileChunk { id: u64, offset: u64, data: Vec<u8> },

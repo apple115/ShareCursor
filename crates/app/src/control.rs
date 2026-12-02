@@ -19,6 +19,9 @@ use sharecursor_protocol::Edge;
 
 /// Shared, thread-safe control state.
 pub struct Control {
+    /// True only while a peer session is actively connected. When false, local
+    /// input must never be swallowed or handed off to a peer.
+    pub connected: AtomicBool,
     /// My pointer is on the peer's screen (forward my input, hide my cursor).
     pub my_away: AtomicBool,
     /// The peer's pointer is on my screen (their input is injected here).
@@ -45,6 +48,7 @@ pub struct Control {
 impl Control {
     pub fn new() -> Self {
         Self {
+            connected: AtomicBool::new(false),
             my_away: AtomicBool::new(false),
             peer_away: AtomicBool::new(false),
             entry: Mutex::new(None),
@@ -54,10 +58,69 @@ impl Control {
             host_armed: AtomicBool::new(false),
         }
     }
+
+    /// Whether a peer session is currently connected.
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Update connection state. Transitioning to disconnected immediately
+    /// resets all away/handoff state so local input can never stay locked out.
+    pub fn set_connected(&self, connected: bool) {
+        use std::sync::atomic::Ordering;
+        self.connected.store(connected, Ordering::Relaxed);
+        if !connected {
+            self.my_away.store(false, Ordering::Relaxed);
+            self.peer_away.store(false, Ordering::Relaxed);
+            self.host_armed.store(false, Ordering::Relaxed);
+            *self.entry.lock().unwrap() = None;
+            *self.return_to.lock().unwrap() = None;
+            *self.send_peer_home.lock().unwrap() = None;
+            *self.host_span.lock().unwrap() = None;
+        }
+    }
 }
 
 impl Default for Control {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn starts_disconnected_and_local() {
+        let c = Control::new();
+        assert!(!c.is_connected());
+        assert!(!c.my_away.load(Ordering::Relaxed));
+        assert!(!c.peer_away.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn disconnect_resets_all_away_state() {
+        let c = Control::new();
+        c.set_connected(true);
+        c.my_away.store(true, Ordering::Relaxed);
+        c.peer_away.store(true, Ordering::Relaxed);
+        c.host_armed.store(true, Ordering::Relaxed);
+        *c.entry.lock().unwrap() = Some((Edge::Right, 100));
+        *c.return_to.lock().unwrap() = Some((Edge::Right, 100));
+        *c.send_peer_home.lock().unwrap() = Some(200);
+        *c.host_span.lock().unwrap() = Some((Edge::Left, (0, 500)));
+
+        c.set_connected(false);
+
+        assert!(!c.is_connected());
+        assert!(!c.my_away.load(Ordering::Relaxed));
+        assert!(!c.peer_away.load(Ordering::Relaxed));
+        assert!(!c.host_armed.load(Ordering::Relaxed));
+        assert!(c.entry.lock().unwrap().is_none());
+        assert!(c.return_to.lock().unwrap().is_none());
+        assert!(c.send_peer_home.lock().unwrap().is_none());
+        assert!(c.host_span.lock().unwrap().is_none());
     }
 }

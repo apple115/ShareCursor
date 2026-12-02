@@ -12,6 +12,7 @@
 #![cfg(feature = "tray")]
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tao::event::Event;
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
@@ -62,7 +63,9 @@ pub fn run() -> anyhow::Result<()> {
     // One button, one behaviour: auto-pair (role in the config only decides who
     // listens; control is symmetric either way). Starts immediately on launch.
     item_status.set_text("ShareCursor — pairing…");
-    spawn_pair();
+    if spawn_pair() {
+        item_start.set_enabled(false);
+    }
 
     // The tray icon must be created after the loop starts on macOS, so we build
     // it lazily on the first `Init` event and keep it alive here (RAII).
@@ -92,8 +95,10 @@ pub fn run() -> anyhow::Result<()> {
                 if ev.id == id_quit {
                     *control_flow = ControlFlow::Exit;
                 } else if ev.id == id_start {
-                    item_status.set_text("ShareCursor — pairing…");
-                    spawn_pair();
+                    if spawn_pair() {
+                        item_status.set_text("ShareCursor — pairing…");
+                        item_start.set_enabled(false);
+                    }
                 } else if ev.id == id_settings {
                     open_settings(&config_path);
                 }
@@ -117,13 +122,25 @@ fn build_event_loop() -> tao::event_loop::EventLoop<UserEvent> {
     EventLoopBuilder::<UserEvent>::with_user_event().build()
 }
 
+static PAIRING_RUNNING: AtomicBool = AtomicBool::new(false);
+
 /// Zero-config auto-pairing in the background (find the peer + connect).
-fn spawn_pair() {
+/// Guarded so repeated clicks or restarts cannot spawn overlapping pair loops.
+fn spawn_pair() -> bool {
+    if PAIRING_RUNNING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        tracing::debug!("auto-pairing already running; ignoring duplicate start");
+        return false;
+    }
     std::thread::spawn(|| {
         if let Err(e) = crate::run::pair() {
             eprintln!("pairing error: {e}");
         }
+        PAIRING_RUNNING.store(false, Ordering::SeqCst);
     });
+    true
 }
 
 /// Open the visual settings window (a separate `sharecursor settings` process,
