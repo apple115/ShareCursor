@@ -402,9 +402,11 @@ fn serve_bulk(
             }
         }
     });
+    let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let last_apply = last.clone();
     std::thread::spawn(move || clipboard::apply(in_rx, last_apply));
-    std::thread::spawn(move || clipboard::watch(out_tx, last));
+    let watch_alive = alive.clone();
+    std::thread::spawn(move || clipboard::watch(out_tx, last, watch_alive));
 
     let mut receiver = FileReceiver::new("received");
     let mut rconn = conn;
@@ -473,6 +475,7 @@ fn serve_bulk(
             }
             Ok(_) => {}
             Err(e) => {
+                alive.store(false, Ordering::Relaxed);
                 tracing::warn!(error = %e, "bulk channel closed");
                 let msg = e.to_string();
                 if msg.contains("decrypt") {
