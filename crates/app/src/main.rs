@@ -115,12 +115,78 @@ fn hide_console_window() {
     }
 }
 
+fn init_logging() {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    let log_path = config::Config::default_path().with_file_name("sharecursor.log");
+    if let Some(dir) = log_path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    // Truncate if the log grows past 2 MiB so it never fills disk.
+    if std::fs::metadata(&log_path)
+        .map(|m| m.len() > 2 * 1024 * 1024)
+        .unwrap_or(false)
+    {
+        let _ = std::fs::write(&log_path, b"");
+    }
+
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .ok()
+        .map(|f| Arc::new(Mutex::new(f)));
+
+    // Install a panic hook so crashes (even under `panic = "abort"` in release
+    // builds with hidden Windows console) always leave a clear trace in
+    // `sharecursor.log`.
+    let panic_file = file.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        let bt = std::backtrace::Backtrace::force_capture();
+        let msg = format!("PANIC: {info}\n{bt}\n");
+        eprintln!("{msg}");
+        if let Some(f) = &panic_file {
+            if let Ok(mut guard) = f.lock() {
+                let _ = guard.write_all(msg.as_bytes());
+                let _ = guard.flush();
+            }
+        }
+    }));
+
+    let filter =
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+
+    if let Some(f) = file {
+        struct TeeWriter(Arc<Mutex<std::fs::File>>);
+        impl Write for TeeWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let _ = std::io::stderr().write_all(buf);
+                if let Ok(mut guard) = self.0.lock() {
+                    let _ = guard.write_all(buf);
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                let _ = std::io::stderr().flush();
+                if let Ok(mut guard) = self.0.lock() {
+                    let _ = guard.flush();
+                }
+                Ok(())
+            }
+        }
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(move || TeeWriter(f.clone()))
+            .init();
+    } else {
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+    }
+}
+
 fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+    init_logging();
 
     let cli = Cli::parse();
 

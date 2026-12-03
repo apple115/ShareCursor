@@ -4022,6 +4022,7 @@ dependencies = [
  "dirs 5.0.1",
  "eframe",
  "enigo",
+ "image",
  "mdns-sd",
  "rdev",
  "serde",

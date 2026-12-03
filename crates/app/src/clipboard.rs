@@ -31,6 +31,142 @@ use sharecursor_protocol::{BulkMsg, ClipboardData};
 /// so a huge multi-monitor screenshot never tears down the TCP bulk channel.
 const MAX_IMAGE_RGBA_BYTES: usize = 56 * 1024 * 1024;
 
+/// macOS pasteboard helpers: `arboard 3.6` only checks `NSPasteboardTypeTIFF`,
+/// missing `public.png` (`NSPasteboardTypePNG`) written by macOS screenshots
+/// (Cmd+Ctrl+Shift+4), WeChat, Snipaste, Chrome, etc.
+#[cfg(target_os = "macos")]
+mod mac_pasteboard {
+    use std::os::raw::{c_char, c_void};
+
+    type Id = *mut c_void;
+    type Sel = *const c_void;
+    type CFTypeRef = *const c_void;
+    type CFStringRef = *const c_void;
+
+    #[link(name = "objc", kind = "dylib")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> Id;
+        fn sel_registerName(name: *const c_char) -> Sel;
+        fn objc_msgSend();
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            s: *const c_char,
+            enc: u32,
+        ) -> CFStringRef;
+        fn CFRelease(cf: CFTypeRef);
+        fn CFDataGetLength(the_data: CFTypeRef) -> isize;
+        fn CFDataGetBytePtr(the_data: CFTypeRef) -> *const u8;
+    }
+
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {}
+
+    unsafe fn general_pasteboard() -> Id {
+        let cls = objc_getClass(c"NSPasteboard".as_ptr());
+        if cls.is_null() {
+            return std::ptr::null_mut();
+        }
+        let sel = sel_registerName(c"generalPasteboard".as_ptr());
+        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        f(cls, sel)
+    }
+
+    /// Monotonic counter incremented by macOS whenever the pasteboard changes.
+    pub fn change_count() -> Option<isize> {
+        unsafe {
+            let pb = general_pasteboard();
+            if pb.is_null() {
+                return None;
+            }
+            let sel = sel_registerName(c"changeCount".as_ptr());
+            let f: unsafe extern "C" fn(Id, Sel) -> isize =
+                std::mem::transmute(objc_msgSend as *const ());
+            Some(f(pb, sel))
+        }
+    }
+
+    /// Read PNG bytes from `NSPasteboard` (`public.png`) and decode to RGBA.
+    pub fn read_png() -> Option<(u32, u32, Vec<u8>)> {
+        let bytes = unsafe {
+            let pb = general_pasteboard();
+            if pb.is_null() {
+                return None;
+            }
+            let key = CFStringCreateWithCString(std::ptr::null(), c"public.png".as_ptr(), 0);
+            if key.is_null() {
+                return None;
+            }
+            let sel = sel_registerName(c"dataForType:".as_ptr());
+            let f: unsafe extern "C" fn(Id, Sel, CFStringRef) -> Id =
+                std::mem::transmute(objc_msgSend as *const ());
+            let data = f(pb, sel, key);
+            CFRelease(key);
+            if data.is_null() {
+                return None;
+            }
+            let len = CFDataGetLength(data as CFTypeRef);
+            if len <= 0 {
+                return None;
+            }
+            let ptr = CFDataGetBytePtr(data as CFTypeRef);
+            if ptr.is_null() {
+                return None;
+            }
+            std::slice::from_raw_parts(ptr, len as usize).to_vec()
+        };
+        let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).ok()?;
+        let rgba = img.into_rgba8();
+        let (w, h) = rgba.dimensions();
+        Some((w, h, rgba.into_raw()))
+    }
+}
+
+fn read_clipboard_image(clipboard: &mut Clipboard) -> Option<(u32, u32, Vec<u8>)> {
+    #[cfg(target_os = "macos")]
+    if let Some(img) = mac_pasteboard::read_png() {
+        return Some(img);
+    }
+    clipboard
+        .get_image()
+        .ok()
+        .map(|img| (img.width as u32, img.height as u32, img.bytes.into_owned()))
+}
+
+/// Halve width & height (2× box downsample) until the raw RGBA buffer fits
+/// comfortably below `MAX_IMAGE_RGBA_BYTES` (e.g. 5K Retina screenshots).
+fn fit_image_limit(mut w: u32, mut h: u32, mut rgba: Vec<u8>) -> (u32, u32, Vec<u8>) {
+    while rgba.len() > MAX_IMAGE_RGBA_BYTES && w >= 2 && h >= 2 {
+        let nw = w / 2;
+        let nh = h / 2;
+        let mut out = vec![0u8; (nw * nh * 4) as usize];
+        for y in 0..nh {
+            for x in 0..nw {
+                let mut sum = [0u32; 4];
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let idx = (((y * 2 + dy) * w + (x * 2 + dx)) * 4) as usize;
+                        for c in 0..4 {
+                            sum[c] += rgba[idx + c] as u32;
+                        }
+                    }
+                }
+                let dst = ((y * nw + x) * 4) as usize;
+                for c in 0..4 {
+                    out[dst + c] = (sum[c] / 4) as u8;
+                }
+            }
+        }
+        w = nw;
+        h = nh;
+        rgba = out;
+    }
+    (w, h, rgba)
+}
+
 /// Shared echo-suppression & synchronization state for one peer session.
 #[derive(Default)]
 pub(crate) struct ClipboardState {
@@ -78,13 +214,13 @@ pub(crate) fn watch(out: Sender<BulkMsg>, shared: LastSeen, alive: Arc<AtomicBoo
 
     // Seed initial clipboard contents so we don't blast stale pre-connection
     // clipboard data on connect.
+    #[cfg(target_os = "macos")]
+    let mut last_change_count = mac_pasteboard::change_count();
     {
         let _io = shared.io_lock.lock().unwrap();
         let mut st = shared.state.lock().unwrap();
-        if let Ok(img) = clipboard.get_image() {
-            let w = img.width as u32;
-            let h = img.height as u32;
-            st.last_image = Some(hash_image(w, h, &img.bytes));
+        if let Some((w, h, rgba)) = read_clipboard_image(&mut clipboard) {
+            st.last_image = Some(hash_image(w, h, &rgba));
         }
         if let Ok(text) = clipboard.get_text() {
             if !text.is_empty() {
@@ -107,7 +243,22 @@ pub(crate) fn watch(out: Sender<BulkMsg>, shared: LastSeen, alive: Arc<AtomicBoo
             .suppress_until
             .is_some_and(|until| Instant::now() < until)
         {
+            #[cfg(target_os = "macos")]
+            {
+                last_change_count = mac_pasteboard::change_count();
+            }
             continue;
+        }
+
+        // On macOS, skip decoding images/text entirely if NSPasteboard's
+        // changeCount hasn't moved since our last poll.
+        #[cfg(target_os = "macos")]
+        {
+            let cur = mac_pasteboard::change_count();
+            if cur.is_some() && cur == last_change_count {
+                continue;
+            }
+            last_change_count = cur;
         }
 
         let msg_to_send = {
@@ -116,30 +267,29 @@ pub(crate) fn watch(out: Sender<BulkMsg>, shared: LastSeen, alive: Arc<AtomicBoo
             // Check image FIRST: screenshots and copied web images often carry
             // both an image and a fallback filename/URL text on the clipboard.
             let mut outgoing = None;
-            if let Ok(img) = clipboard.get_image() {
-                let (w, h) = (img.width as u32, img.height as u32);
-                let rgba = img.bytes.into_owned();
+            if let Some((w, h, rgba)) = read_clipboard_image(&mut clipboard) {
                 let fp = hash_image(w, h, &rgba);
                 let mut st = shared.state.lock().unwrap();
                 if st.last_image != Some(fp) {
                     st.last_image = Some(fp);
-                    if rgba.len() <= MAX_IMAGE_RGBA_BYTES {
+                    let (sw, sh, srgba) = fit_image_limit(w, h, rgba);
+                    if srgba.len() <= MAX_IMAGE_RGBA_BYTES {
                         tracing::info!(
-                            width = w,
-                            height = h,
-                            bytes = rgba.len(),
+                            width = sw,
+                            height = sh,
+                            bytes = srgba.len(),
                             "sending clipboard image"
                         );
                         outgoing = Some(BulkMsg::Clipboard(ClipboardData::Image {
-                            width: w,
-                            height: h,
-                            rgba,
+                            width: sw,
+                            height: sh,
+                            rgba: srgba,
                         }));
                     } else {
                         tracing::warn!(
-                            width = w,
-                            height = h,
-                            bytes = rgba.len(),
+                            width = sw,
+                            height = sh,
+                            bytes = srgba.len(),
                             "clipboard image exceeds max frame size; skipping"
                         );
                     }
@@ -232,11 +382,9 @@ pub(crate) fn apply(inbox: Receiver<ClipboardData>, shared: LastSeen) {
                             ok = true;
                             // Re-hash what the OS actually stored so macOS/Windows
                             // RGBA re-encoding doesn't look like a new local copy.
-                            if let Ok(readback) = clipboard.get_image() {
-                                let rw = readback.width as u32;
-                                let rh = readback.height as u32;
+                            if let Some((rw, rh, rrgba)) = read_clipboard_image(&mut clipboard) {
                                 shared.state.lock().unwrap().last_image =
-                                    Some(hash_image(rw, rh, &readback.bytes));
+                                    Some(hash_image(rw, rh, &rrgba));
                             }
                             tracing::info!(
                                 width,

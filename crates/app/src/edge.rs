@@ -171,14 +171,16 @@ pub fn entry_point_in(bounds: DesktopBounds, edge: Edge, perp: i32) -> (i32, i32
 /// (vertical for left/right, horizontal for top/bottom).
 pub fn entry_point(edge: Edge, perp: i32, w: u32, h: u32) -> (i32, i32) {
     let (wi, hi) = (w as i32, h as i32);
-    let py = perp.clamp(0, hi - 1);
-    let px = perp.clamp(0, wi - 1);
+    let max_x = (wi - 1).max(0);
+    let max_y = (hi - 1).max(0);
+    let py = perp.clamp(0, max_y);
+    let px = perp.clamp(0, max_x);
     const INSET: i32 = 8;
     match edge {
-        Edge::Left => (INSET.min(wi - 1), py),
-        Edge::Right => ((wi - 1 - INSET).max(0), py),
-        Edge::Top => (px, INSET.min(hi - 1)),
-        Edge::Bottom => (px, (hi - 1 - INSET).max(0)),
+        Edge::Left => (INSET.min(max_x), py),
+        Edge::Right => ((max_x - INSET).max(0), py),
+        Edge::Top => (px, INSET.min(max_y)),
+        Edge::Bottom => (px, (max_y - INSET).max(0)),
     }
 }
 
@@ -195,13 +197,13 @@ pub fn perp_dim(edge: Edge, w: u32, h: u32) -> u32 {
 /// entry position, given `offset` (the client screen's top/left relative to the
 /// server's, in server pixels). Clamped to the client's dimension.
 pub fn map_to_client(server_perp: i32, offset: i32, client_dim: u32) -> i32 {
-    (server_perp - offset).clamp(0, client_dim as i32 - 1)
+    (server_perp - offset).clamp(0, (client_dim as i32 - 1).max(0))
 }
 
 /// Inverse of [`map_to_client`] (kept for tests/documentation of the mapping).
 #[allow(dead_code)]
 pub fn map_to_server(client_perp: i32, offset: i32, server_dim: u32) -> i32 {
-    (client_perp + offset).clamp(0, server_dim as i32 - 1)
+    (client_perp + offset).clamp(0, (server_dim as i32 - 1).max(0))
 }
 
 /// The span along THIS screen's border edge (`0..this_dim`) that actually
@@ -401,5 +403,13 @@ mod tests {
         assert_eq!(cfg.hit(2559, 600), Some(Edge::Right));
         // Entry point lands inside the MacBook display's left edge.
         assert_eq!(entry_point_in(bounds, Edge::Left, 600), (-1504, 600));
+    }
+
+    #[test]
+    fn zero_dimensions_never_panic_on_clamp() {
+        assert_eq!(entry_point(Edge::Left, 500, 0, 0), (0, 0));
+        assert_eq!(entry_point(Edge::Right, 500, 0, 0), (0, 0));
+        assert_eq!(map_to_client(500, 100, 0), 0);
+        assert_eq!(map_to_server(500, 100, 0), 0);
     }
 }
