@@ -104,9 +104,12 @@ fast, permissionless unit tests.
    or reconnect retries are running.
 2. **Capture & swallow:** When `control.is_connected()` and `control.my_away`
    are both true, `capture.rs` translates events to portable `InputEvent`s,
-   pushes them over an `mpsc` channel, and suppresses local input (on macOS,
-   hiding and re-centring the cursor to extract relative deltas). When no peer is
-   connected, `capture.rs` passes all local input straight through.
+   pushes them over an `mpsc` channel, and suppresses local input. On macOS the
+   cursor is parked at the centre, hidden, and **decoupled** from the mouse
+   (`CGAssociateMouseAndMouseCursorPosition(false)`); the raw HID delta on each
+   event is forwarded, so the hidden cursor never drifts over local UI or onto
+   another display. When no peer is connected, `capture.rs` passes all local
+   input straight through.
 3. **Coalesce & seal:** `run.rs::run_peer_input` drains the tick's events into
    one `InputMsg::Events` batch and `transport.rs` seals + sends it over UDP.
 4. **Decrypt & inject:** On the peer, `transport.rs` decrypts, drops out-of-order

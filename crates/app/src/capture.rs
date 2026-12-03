@@ -8,8 +8,10 @@
 //!  * **active**   → events are forwarded to the client and swallowed locally.
 //!  * **inactive** → events pass straight through to this machine, nothing sent.
 //!
-//! rdev reports **absolute** cursor positions; we convert to relative deltas so
-//! the client's cursor tracks motion without coupling to screen geometry.
+//! We forward **relative** deltas so the client's cursor tracks motion without
+//! coupling to screen geometry. On non-macOS platforms those come from
+//! successive absolute positions; on macOS the cursor is frozen and hidden, and
+//! the raw HID delta carried by each event is used instead (see `mac_cursor`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -28,8 +30,14 @@ pub const TOGGLE_KEY: rdev::Key = rdev::Key::F12;
 // macOS cursor capture (the Deskflow technique). Lets the local cursor "leave"
 // this screen (extend, not mirror) while the client has control:
 //  * hide it from a background app via the private `SetsCursorInBackground`,
-//  * keep warping it to the screen centre so it never hits an edge,
-//  * zero the local-events suppression interval so warps don't lag.
+//  * park it at the screen centre and DECOUPLE it from the physical mouse
+//    (`CGAssociateMouseAndMouseCursorPosition(false)`), so it cannot drift over
+//    local UI (hover highlights / "ghosting") or wander onto another display,
+//  * read the raw HID delta carried by each event and forward that.
+//
+// Without the decoupling the hidden cursor still moves with the mouse, hovering
+// over menu items, buttons, the Dock, etc. — which is visible even though the
+// pointer itself is hidden.
 #[cfg(target_os = "macos")]
 mod mac_cursor {
     use std::os::raw::{c_char, c_void};
@@ -46,8 +54,6 @@ mod mac_cursor {
     extern "C" {
         fn CGMainDisplayID() -> u32;
         fn CGWarpMouseCursorPosition(p: CGPoint) -> i32;
-        fn CGEventCreate(source: *const c_void) -> *const c_void;
-        fn CGEventGetLocation(event: *const c_void) -> CGPoint;
         fn CGDisplayHideCursor(display: u32) -> i32;
         fn CGDisplayShowCursor(display: u32) -> i32;
         fn CGAssociateMouseAndMouseCursorPosition(connected: bool) -> i32;
@@ -81,16 +87,31 @@ mod mac_cursor {
             CGWarpMouseCursorPosition(CGPoint { x, y });
         }
     }
-    /// The ACTUAL current cursor position (not a stale event location). This is
-    /// what makes the warp-to-centre delta scheme stable (Deskflow does the same).
-    pub fn current_pos() -> (f64, f64) {
-        unsafe {
-            let e = CGEventCreate(std::ptr::null());
-            let p = CGEventGetLocation(e);
-            if !e.is_null() {
-                CFRelease(e);
+    /// Park the cursor at `(x, y)`, hide it, and decouple it from the physical
+    /// mouse. While decoupled the cursor is frozen in place: it cannot move, so
+    /// it cannot trigger hover effects on local UI or appear on another display.
+    /// Mouse motion is still delivered to our event tap (with raw HID deltas).
+    pub fn hide_cursor_at(x: f64, y: f64) {
+        if CURSOR_HIDDEN.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            // Already hidden — just make sure it stays parked and frozen.
+            warp_to(x, y);
+            unsafe {
+                CGAssociateMouseAndMouseCursorPosition(false);
             }
-            (p.x, p.y)
+            return;
+        }
+        set_bg_cursor_property();
+        let hide_err = unsafe { CGDisplayHideCursor(CGMainDisplayID()) };
+        if hide_err != 0 {
+            // Usually a missing Accessibility/Input Monitoring grant.
+            tracing::warn!(
+                error = hide_err,
+                "CGDisplayHideCursor failed; the local cursor may stay visible"
+            );
+        }
+        warp_to(x, y);
+        unsafe {
+            CGAssociateMouseAndMouseCursorPosition(false);
         }
     }
     fn set_bg_cursor_property() {
@@ -109,23 +130,40 @@ mod mac_cursor {
     }
     static CURSOR_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-    pub fn hide_cursor() {
-        if CURSOR_HIDDEN.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            return;
-        }
-        set_bg_cursor_property();
-        unsafe {
-            CGDisplayHideCursor(CGMainDisplayID());
-            CGAssociateMouseAndMouseCursorPosition(true); // visibility bug fix
-        }
-    }
     pub fn show_cursor() {
         if !CURSOR_HIDDEN.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            // Even if we never hid it, make sure a previous session's freeze is
+            // not still in effect.
+            unsafe {
+                CGAssociateMouseAndMouseCursorPosition(true);
+            }
             return;
         }
         set_bg_cursor_property();
         unsafe {
             CGDisplayShowCursor(CGMainDisplayID());
+            CGAssociateMouseAndMouseCursorPosition(true);
+        }
+    }
+    /// Show the cursor, move it to `(x, y)`, then reconnect it to the mouse.
+    /// Order matters: re-associating before the warp leaves the cursor briefly
+    /// unresponsive (see GLFW issue #1962), so warp first, associate last.
+    pub fn restore_at(x: f64, y: f64) {
+        if CURSOR_HIDDEN.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            set_bg_cursor_property();
+            unsafe {
+                CGDisplayShowCursor(CGMainDisplayID());
+            }
+        }
+        warp_to(x, y);
+        unsafe {
+            CGAssociateMouseAndMouseCursorPosition(true);
+        }
+    }
+    /// Reconnect the mouse to the cursor without touching visibility. Called at
+    /// capture startup in case a previous run died while the cursor was frozen.
+    pub fn ensure_associated() {
+        unsafe {
             CGAssociateMouseAndMouseCursorPosition(true);
         }
     }
@@ -173,6 +211,8 @@ mod mac_grab {
     const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
 
     const K_CG_MOUSE_EVENT_BUTTON_NUMBER: u32 = 3;
+    const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
+    const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
     const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
     const K_CG_SCROLL_WHEEL_DELTA_AXIS_1: u32 = 96;
     const K_CG_SCROLL_WHEEL_DELTA_AXIS_2: u32 = 97;
@@ -212,6 +252,7 @@ mod mac_grab {
         fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
         fn CGEventGetLocation(event: *const c_void) -> CGPoint;
         fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
+        fn CGEventGetDoubleValueField(event: CGEventRef, field: u32) -> f64;
         fn CGEventGetFlags(event: CGEventRef) -> u64;
     }
 
@@ -228,8 +269,12 @@ mod mac_grab {
         static kCFRunLoopCommonModes: CFStringRef;
     }
 
+    /// `(event, raw HID delta)` — the delta is `Some` for mouse-move and
+    /// mouse-drag events and stays valid even while the cursor is frozen.
+    type TapCallbackFn = dyn Fn(Event, Option<(f64, f64)>) -> Option<Event>;
+
     struct TapContext {
-        callback: Box<dyn Fn(Event) -> Option<Event>>,
+        callback: Box<TapCallbackFn>,
         tap: AtomicPtr<c_void>,
     }
 
@@ -443,13 +488,30 @@ mod mac_grab {
             _ => None,
         };
 
+        // Raw HID delta, valid even while the cursor is decoupled/frozen. Only
+        // movement events carry it; the absolute event location is frozen in
+        // that mode and must not be used to derive motion.
+        let delta = matches!(
+            ev_type,
+            K_CG_EVENT_MOUSE_MOVED
+                | K_CG_EVENT_LEFT_MOUSE_DRAGGED
+                | K_CG_EVENT_RIGHT_MOUSE_DRAGGED
+                | K_CG_EVENT_OTHER_MOUSE_DRAGGED
+        )
+        .then(|| {
+            (
+                CGEventGetDoubleValueField(cg_event, K_CG_MOUSE_EVENT_DELTA_X),
+                CGEventGetDoubleValueField(cg_event, K_CG_MOUSE_EVENT_DELTA_Y),
+            )
+        });
+
         if let Some(et) = event_type {
             let ev = Event {
                 time: SystemTime::now(),
                 name: None,
                 event_type: et,
             };
-            if (ctx.callback)(ev).is_none() {
+            if (ctx.callback)(ev, delta).is_none() {
                 return std::ptr::null_mut();
             }
         }
@@ -458,7 +520,7 @@ mod mac_grab {
 
     pub fn grab<F>(callback: F) -> anyhow::Result<()>
     where
-        F: Fn(Event) -> Option<Event> + 'static,
+        F: Fn(Event, Option<(f64, f64)>) -> Option<Event> + 'static,
     {
         let ctx = Box::new(TapContext {
             callback: Box::new(callback),
@@ -568,6 +630,9 @@ pub fn attach(session: CaptureSession) -> CaptureGuard {
         std::thread::spawn(|| {
             if let Err(e) = run_singleton() {
                 tracing::error!(error = %e, "capture thread stopped");
+                // Never leave the cursor hidden/frozen if the tap dies.
+                #[cfg(target_os = "macos")]
+                mac_cursor::show_cursor();
                 CAPTURE_STARTED.store(false, Ordering::SeqCst);
             }
         });
@@ -579,13 +644,22 @@ pub fn attach(session: CaptureSession) -> CaptureGuard {
 /// Start the single process-wide `rdev::grab` loop. Blocks until it errors.
 fn run_singleton() -> anyhow::Result<()> {
     // grab's callback is `Fn` (not `FnMut`) so mutable state lives behind locks.
+    // (macOS reads raw HID deltas instead of diffing absolute positions.)
+    #[cfg(not(target_os = "macos"))]
     let last_pos: Mutex<Option<(f64, f64)>> = Mutex::new(None);
     #[cfg(target_os = "macos")]
     let was_active = AtomicBool::new(false);
+    // Sub-point remainder carried between mouse events while the cursor is
+    // frozen, so slow motion isn't lost to integer rounding.
     #[cfg(target_os = "macos")]
-    let awaiting_warp = AtomicBool::new(false);
+    let delta_frac: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
     #[cfg(target_os = "macos")]
-    mac_cursor::zero_suppression();
+    {
+        mac_cursor::zero_suppression();
+        // If a previous run died while the cursor was decoupled, the mouse
+        // could still be frozen system-wide. Always restore the association.
+        mac_cursor::ensure_associated();
+    }
     // Reliable escape hotkeys:
     //  1. BOTH Shift keys held together toggles control.
     //  2. Triple-tap Escape within 800ms unconditionally reclaims local control
@@ -618,12 +692,14 @@ fn run_singleton() -> anyhow::Result<()> {
         }
     };
 
-    let callback = move |event: Event| -> Option<Event> {
+    let callback = move |event: Event, raw_delta: Option<(f64, f64)>| -> Option<Event> {
+        #[cfg(not(target_os = "macos"))]
+        let _ = raw_delta;
         let Some(session) = active_session() else {
             #[cfg(target_os = "macos")]
             if was_active.swap(false, Ordering::Relaxed) {
                 mac_cursor::show_cursor();
-                *last_pos.lock().unwrap() = None;
+                *delta_frac.lock().unwrap() = (0.0, 0.0);
             }
             return Some(event);
         };
@@ -635,7 +711,7 @@ fn run_singleton() -> anyhow::Result<()> {
             #[cfg(target_os = "macos")]
             if was_active.swap(false, Ordering::Relaxed) {
                 mac_cursor::show_cursor();
-                *last_pos.lock().unwrap() = None;
+                *delta_frac.lock().unwrap() = (0.0, 0.0);
             }
             return Some(event);
         }
@@ -756,20 +832,20 @@ fn run_singleton() -> anyhow::Result<()> {
 
         let is_active = control.is_connected() && control.my_away.load(Ordering::Relaxed);
 
-        // macOS: on control changes, hide/show the local cursor and recentre it.
+        // macOS: on control changes, hide/show the local cursor. While away it
+        // is parked at the centre and decoupled from the mouse, so it stays put
+        // (no hover highlights, no wandering onto another display).
         #[cfg(target_os = "macos")]
         {
             let was = was_active.swap(is_active, Ordering::Relaxed);
             if is_active && !was {
-                mac_cursor::hide_cursor();
-                mac_cursor::warp_to(cx, cy);
-                awaiting_warp.store(true, Ordering::Relaxed);
-                *last_pos.lock().unwrap() = Some((cx, cy));
+                *delta_frac.lock().unwrap() = (0.0, 0.0);
+                mac_cursor::hide_cursor_at(cx, cy);
             } else if !is_active && was {
-                awaiting_warp.store(false, Ordering::Relaxed);
-                mac_cursor::show_cursor();
+                *delta_frac.lock().unwrap() = (0.0, 0.0);
                 // Re-place our cursor where the client crossed back, so it
-                // returns at the matching spot (not the centre).
+                // returns at the matching spot (not the centre), then reconnect
+                // it to the mouse.
                 let (wx, wy) = match control.return_to.lock().unwrap().take() {
                     Some((edge, perp)) => {
                         let (px, py) = crate::edge::entry_point_in(bounds, edge, perp);
@@ -777,67 +853,55 @@ fn run_singleton() -> anyhow::Result<()> {
                     }
                     None => (cx, cy),
                 };
-                mac_cursor::warp_to(wx, wy);
-                *last_pos.lock().unwrap() = None;
+                mac_cursor::restore_at(wx, wy);
             }
         }
 
         let mapped = match event.event_type {
             EventType::MouseMove { x, y } => {
+                // macOS uses the raw HID delta; the event location is frozen
+                // while the cursor is decoupled.
+                #[cfg(target_os = "macos")]
+                let _ = (x, y);
                 #[cfg(target_os = "macos")]
                 let ev = {
-                    let mut lp = last_pos.lock().unwrap();
                     if is_active {
-                        let _ = (x, y); // event position is stale; we query live
-                        let (mx, my) = mac_cursor::current_pos();
-                        // After a warp to centre, ignore any pre-warp stale
-                        // readings until the cursor actually lands near centre.
-                        if awaiting_warp.load(Ordering::Relaxed) {
-                            let near_center = (mx - cx).abs() < 150.0 && (my - cy).abs() < 150.0;
-                            if near_center {
-                                awaiting_warp.store(false, Ordering::Relaxed);
-                                *lp = Some((mx, my));
+                        // The local cursor is parked, hidden and decoupled from
+                        // the mouse, so the event's location never changes. The
+                        // raw HID delta carried by the event is the real motion.
+                        match raw_delta {
+                            Some((dx, dy)) => {
+                                // Carry the sub-point remainder between events so
+                                // slow trackpad motion isn't lost to rounding.
+                                let mut frac = delta_frac.lock().unwrap();
+                                if !dx.is_finite() || !dy.is_finite() {
+                                    *frac = (0.0, 0.0);
+                                    None
+                                } else {
+                                    frac.0 += dx;
+                                    frac.1 += dy;
+                                    let ix = frac.0.round() as i32;
+                                    let iy = frac.1.round() as i32;
+                                    let spike = (ix as f64).abs() > cx - 10.0
+                                        || (iy as f64).abs() > cy - 10.0;
+                                    if spike {
+                                        // Absurd jump from a stalled tap: drop it.
+                                        *frac = (0.0, 0.0);
+                                        None
+                                    } else if ix != 0 || iy != 0 {
+                                        frac.0 -= ix as f64;
+                                        frac.1 -= iy as f64;
+                                        Some(InputEvent::MouseMove { dx: ix, dy: iy })
+                                    } else {
+                                        None
+                                    }
+                                }
                             }
-                            None
-                        } else {
-                            let (px, py) = (*lp).unwrap_or((mx, my));
-                            let dx = (mx - px).round() as i32;
-                            let dy = (my - py).round() as i32;
-                            // Only warp back to centre when the hidden cursor
-                            // approaches a screen edge — NOT on every single
-                            // pixel move. Continuous warping breaks macOS
-                            // long-press/drag smoothness and drops sub-pixel
-                            // motion.
-                            let margin = 100.0_f64.min(cx / 2.0).min(cy / 2.0);
-                            let near_edge = mx < margin
-                                || mx > (main_screen.0 as f64 - margin)
-                                || my < margin
-                                || my > (main_screen.1 as f64 - margin);
-                            if near_edge {
-                                mac_cursor::warp_to(cx, cy);
-                                awaiting_warp.store(true, Ordering::Relaxed);
-                                *lp = Some((cx, cy));
-                            } else if dx != 0 || dy != 0 {
-                                // Advance by the exact integer delta emitted so
-                                // sub-pixel motion accumulates cleanly.
-                                *lp = Some((px + dx as f64, py + dy as f64));
-                            }
-                            if (dx == 0 && dy == 0)
-                                || (dx.abs() as f64) > cx - 10.0
-                                || (dy.abs() as f64) > cy - 10.0
-                            {
-                                None
-                            } else {
-                                Some(InputEvent::MouseMove { dx, dy })
-                            }
+                            None => None,
                         }
                     } else {
-                        let e = (*lp).map(|(px, py)| InputEvent::MouseMove {
-                            dx: (x - px).round() as i32,
-                            dy: (y - py).round() as i32,
-                        });
-                        *lp = Some((x, y));
-                        e
+                        // Local pointer: nothing to forward.
+                        None
                     }
                 };
                 #[cfg(not(target_os = "macos"))]
@@ -878,22 +942,11 @@ fn run_singleton() -> anyhow::Result<()> {
             if let Some(ev) = mapped {
                 let _ = session.tx.send(ev);
             }
-            // macOS: mouse-move MUST pass through so the re-centre warp is
-            // honoured by the window server (Deskflow does the same); everything
-            // else (clicks, keys, scroll) is suppressed locally. On other
-            // platforms rdev suppresses cleanly, so we drop everything.
-            #[cfg(target_os = "macos")]
-            {
-                if matches!(event.event_type, EventType::MouseMove { .. }) {
-                    Some(event)
-                } else {
-                    None
-                }
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                None
-            }
+            // While our pointer is away the local cursor is parked, hidden and
+            // decoupled from the mouse, so NOTHING — including mouse-move — may
+            // reach the window server. Letting moves through would move the
+            // hidden cursor over local UI and trigger hover highlights.
+            None
         } else {
             Some(event) // let this machine handle it normally
         }
@@ -905,7 +958,8 @@ fn run_singleton() -> anyhow::Result<()> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        rdev::grab(callback).map_err(|e| anyhow::anyhow!("input capture failed: {e:?}"))?;
+        rdev::grab(move |e| callback(e, None))
+            .map_err(|e| anyhow::anyhow!("input capture failed: {e:?}"))?;
     }
     Ok(())
 }
