@@ -7,6 +7,19 @@ All notable changes to ShareCursor are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.6.6] - 2026-12-03
+
+### Fixed
+- **Clipboard text & image sync reliability** — check images before fallback
+  text/URL representations so screenshots and browser-copied images actually
+  sync; serialize `arboard` I/O with a shared lock and retry transient
+  `OpenClipboard` errors on Windows; re-hash after `set_image` with a brief
+  suppression window to stop macOS/Windows color-space echo loops; cap raw RGBA
+  payloads below `MAX_FRAME`; and stop `clipboard::watch` cleanly on disconnect.
+- **Anti-hijack safety guards** — 3-second UDP dead-man's switch automatically
+  reclaims local control if the peer goes unresponsive while `my_away`, triple-
+  tap `Escape` panic escape, and redundant `PointerEnter`/`PointerEnd` sends.
+
 ## [0.6.5] - 2026-12-03
 
 ### Fixed
