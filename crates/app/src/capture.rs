@@ -131,6 +131,371 @@ mod mac_cursor {
     }
 }
 
+/// Native macOS `CGEventTap` capture replacing `rdev::grab` on macOS.
+///
+/// Why: `rdev 0.5.3` omits `LeftMouseDragged`, `RightMouseDragged`,
+/// `OtherMouseDragged`, and `OtherMouseDown/Up` from its `convert()` match,
+/// silently dropping ALL mouse movement while a button is held (breaking
+/// long-press screenshots, window dragging, and text selection). It also does
+/// not re-enable the tap on `kCGEventTapDisabledByTimeout`.
+#[cfg(target_os = "macos")]
+mod mac_grab {
+    use std::os::raw::c_void;
+    use std::sync::atomic::{AtomicPtr, Ordering};
+    use std::time::SystemTime;
+
+    use rdev::{Button, Event, EventType, Key};
+
+    use super::mac_cursor::CGPoint;
+
+    type CGEventRef = *mut c_void;
+    type CGEventTapProxy = *mut c_void;
+    type CFMachPortRef = *mut c_void;
+    type CFRunLoopSourceRef = *mut c_void;
+    type CFRunLoopRef = *mut c_void;
+    type CFStringRef = *const c_void;
+
+    const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
+    const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
+    const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
+    const K_CG_EVENT_RIGHT_MOUSE_UP: u32 = 4;
+    const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
+    const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
+    const K_CG_EVENT_RIGHT_MOUSE_DRAGGED: u32 = 7;
+    const K_CG_EVENT_KEY_DOWN: u32 = 10;
+    const K_CG_EVENT_KEY_UP: u32 = 11;
+    const K_CG_EVENT_FLAGS_CHANGED: u32 = 12;
+    const K_CG_EVENT_SCROLL_WHEEL: u32 = 22;
+    const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
+    const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
+    const K_CG_EVENT_OTHER_MOUSE_DRAGGED: u32 = 27;
+    const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
+    const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
+
+    const K_CG_MOUSE_EVENT_BUTTON_NUMBER: u32 = 3;
+    const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
+    const K_CG_SCROLL_WHEEL_DELTA_AXIS_1: u32 = 96;
+    const K_CG_SCROLL_WHEEL_DELTA_AXIS_2: u32 = 97;
+
+    const EVENT_MASK: u64 = (1 << K_CG_EVENT_LEFT_MOUSE_DOWN)
+        | (1 << K_CG_EVENT_LEFT_MOUSE_UP)
+        | (1 << K_CG_EVENT_RIGHT_MOUSE_DOWN)
+        | (1 << K_CG_EVENT_RIGHT_MOUSE_UP)
+        | (1 << K_CG_EVENT_MOUSE_MOVED)
+        | (1 << K_CG_EVENT_LEFT_MOUSE_DRAGGED)
+        | (1 << K_CG_EVENT_RIGHT_MOUSE_DRAGGED)
+        | (1 << K_CG_EVENT_KEY_DOWN)
+        | (1 << K_CG_EVENT_KEY_UP)
+        | (1 << K_CG_EVENT_FLAGS_CHANGED)
+        | (1 << K_CG_EVENT_SCROLL_WHEEL)
+        | (1 << K_CG_EVENT_OTHER_MOUSE_DOWN)
+        | (1 << K_CG_EVENT_OTHER_MOUSE_UP)
+        | (1 << K_CG_EVENT_OTHER_MOUSE_DRAGGED);
+
+    type TapCallback = unsafe extern "C" fn(
+        proxy: CGEventTapProxy,
+        ev_type: u32,
+        event: CGEventRef,
+        user_info: *mut c_void,
+    ) -> CGEventRef;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventTapCreate(
+            tap: u32,
+            place: u32,
+            options: u32,
+            events_of_interest: u64,
+            callback: TapCallback,
+            user_info: *mut c_void,
+        ) -> CFMachPortRef;
+        fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
+        fn CGEventGetLocation(event: *const c_void) -> CGPoint;
+        fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
+        fn CGEventGetFlags(event: CGEventRef) -> u64;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFMachPortCreateRunLoopSource(
+            allocator: *const c_void,
+            port: CFMachPortRef,
+            order: isize,
+        ) -> CFRunLoopSourceRef;
+        fn CFRunLoopGetCurrent() -> CFRunLoopRef;
+        fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
+        fn CFRunLoopRun();
+        static kCFRunLoopCommonModes: CFStringRef;
+    }
+
+    struct TapContext {
+        callback: Box<dyn Fn(Event) -> Option<Event>>,
+        tap: AtomicPtr<c_void>,
+    }
+
+    fn key_from_code(code: u16) -> Key {
+        match code {
+            0 => Key::KeyA,
+            1 => Key::KeyS,
+            2 => Key::KeyD,
+            3 => Key::KeyF,
+            4 => Key::KeyH,
+            5 => Key::KeyG,
+            6 => Key::KeyZ,
+            7 => Key::KeyX,
+            8 => Key::KeyC,
+            9 => Key::KeyV,
+            11 => Key::KeyB,
+            12 => Key::KeyQ,
+            13 => Key::KeyW,
+            14 => Key::KeyE,
+            15 => Key::KeyR,
+            16 => Key::KeyY,
+            17 => Key::KeyT,
+            18 => Key::Num1,
+            19 => Key::Num2,
+            20 => Key::Num3,
+            21 => Key::Num4,
+            22 => Key::Num6,
+            23 => Key::Num5,
+            24 => Key::Equal,
+            25 => Key::Num9,
+            26 => Key::Num7,
+            27 => Key::Minus,
+            28 => Key::Num8,
+            29 => Key::Num0,
+            30 => Key::RightBracket,
+            31 => Key::KeyO,
+            32 => Key::KeyU,
+            33 => Key::LeftBracket,
+            34 => Key::KeyI,
+            35 => Key::KeyP,
+            36 => Key::Return,
+            37 => Key::KeyL,
+            38 => Key::KeyJ,
+            39 => Key::Quote,
+            40 => Key::KeyK,
+            41 => Key::SemiColon,
+            42 => Key::BackSlash,
+            43 => Key::Comma,
+            44 => Key::Slash,
+            45 => Key::KeyN,
+            46 => Key::KeyM,
+            47 => Key::Dot,
+            48 => Key::Tab,
+            49 => Key::Space,
+            50 => Key::BackQuote,
+            51 => Key::Backspace,
+            53 => Key::Escape,
+            54 => Key::MetaRight,
+            55 => Key::MetaLeft,
+            56 => Key::ShiftLeft,
+            57 => Key::CapsLock,
+            58 => Key::Alt,
+            59 => Key::ControlLeft,
+            60 => Key::ShiftRight,
+            61 => Key::AltGr,
+            62 => Key::ControlRight,
+            63 => Key::Function,
+            96 => Key::F5,
+            97 => Key::F6,
+            98 => Key::F7,
+            99 => Key::F3,
+            100 => Key::F8,
+            101 => Key::F9,
+            103 => Key::F11,
+            109 => Key::F10,
+            111 => Key::F12,
+            115 => Key::Home,
+            116 => Key::PageUp,
+            117 => Key::Delete,
+            118 => Key::F4,
+            119 => Key::End,
+            120 => Key::F2,
+            121 => Key::PageDown,
+            122 => Key::F1,
+            123 => Key::LeftArrow,
+            124 => Key::RightArrow,
+            125 => Key::DownArrow,
+            126 => Key::UpArrow,
+            other => Key::Unknown(other as u32),
+        }
+    }
+
+    fn modifier_pressed(code: u16, flags: u64) -> Option<bool> {
+        match code {
+            // Left/Right Shift: check device-specific mask, falling back to generic shift bit.
+            56 => Some(
+                (flags & 0x0002_0002) == 0x0002_0002
+                    || (flags & 0x0002_0000 != 0 && flags & 0x0004 == 0),
+            ),
+            60 => Some(
+                (flags & 0x0002_0004) == 0x0002_0004
+                    || (flags & 0x0002_0000 != 0 && flags & 0x0002 == 0),
+            ),
+            // Left/Right Control
+            59 => Some(
+                (flags & 0x0004_0001) == 0x0004_0001
+                    || (flags & 0x0004_0000 != 0 && flags & 0x2000 == 0),
+            ),
+            62 => Some(
+                (flags & 0x0004_2000) == 0x0004_2000
+                    || (flags & 0x0004_0000 != 0 && flags & 0x0001 == 0),
+            ),
+            // Left/Right Option (Alt)
+            58 => Some(
+                (flags & 0x0008_0020) == 0x0008_0020
+                    || (flags & 0x0008_0000 != 0 && flags & 0x0040 == 0),
+            ),
+            61 => Some(
+                (flags & 0x0008_0040) == 0x0008_0040
+                    || (flags & 0x0008_0000 != 0 && flags & 0x0020 == 0),
+            ),
+            // Left/Right Command (Meta)
+            55 => Some(
+                (flags & 0x0010_0008) == 0x0010_0008
+                    || (flags & 0x0010_0000 != 0 && flags & 0x0010 == 0),
+            ),
+            54 => Some(
+                (flags & 0x0010_0010) == 0x0010_0010
+                    || (flags & 0x0010_0000 != 0 && flags & 0x0008 == 0),
+            ),
+            // CapsLock
+            57 => Some(flags & 0x0001_0000 != 0),
+            _ => None,
+        }
+    }
+
+    fn other_button(event: CGEventRef) -> Button {
+        let num = unsafe { CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_BUTTON_NUMBER) };
+        match num {
+            0 => Button::Left,
+            1 => Button::Right,
+            2 => Button::Middle,
+            n => Button::Unknown(n.saturating_sub(3).clamp(0, 255) as u8),
+        }
+    }
+
+    unsafe extern "C" fn raw_callback(
+        _proxy: CGEventTapProxy,
+        ev_type: u32,
+        cg_event: CGEventRef,
+        user_info: *mut c_void,
+    ) -> CGEventRef {
+        if user_info.is_null() {
+            return cg_event;
+        }
+        let ctx = &*(user_info as *const TapContext);
+
+        // Automatically re-enable if macOS disabled the tap on timeout.
+        if ev_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
+            || ev_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+        {
+            let tap = ctx.tap.load(Ordering::Relaxed);
+            if !tap.is_null() {
+                CGEventTapEnable(tap, true);
+            }
+            return cg_event;
+        }
+
+        let event_type = match ev_type {
+            K_CG_EVENT_LEFT_MOUSE_DOWN => Some(EventType::ButtonPress(Button::Left)),
+            K_CG_EVENT_LEFT_MOUSE_UP => Some(EventType::ButtonRelease(Button::Left)),
+            K_CG_EVENT_RIGHT_MOUSE_DOWN => Some(EventType::ButtonPress(Button::Right)),
+            K_CG_EVENT_RIGHT_MOUSE_UP => Some(EventType::ButtonRelease(Button::Right)),
+            K_CG_EVENT_OTHER_MOUSE_DOWN => Some(EventType::ButtonPress(other_button(cg_event))),
+            K_CG_EVENT_OTHER_MOUSE_UP => Some(EventType::ButtonRelease(other_button(cg_event))),
+            K_CG_EVENT_MOUSE_MOVED
+            | K_CG_EVENT_LEFT_MOUSE_DRAGGED
+            | K_CG_EVENT_RIGHT_MOUSE_DRAGGED
+            | K_CG_EVENT_OTHER_MOUSE_DRAGGED => {
+                let p = CGEventGetLocation(cg_event as *const c_void);
+                Some(EventType::MouseMove { x: p.x, y: p.y })
+            }
+            K_CG_EVENT_KEY_DOWN => {
+                let code =
+                    CGEventGetIntegerValueField(cg_event, K_CG_KEYBOARD_EVENT_KEYCODE) as u16;
+                Some(EventType::KeyPress(key_from_code(code)))
+            }
+            K_CG_EVENT_KEY_UP => {
+                let code =
+                    CGEventGetIntegerValueField(cg_event, K_CG_KEYBOARD_EVENT_KEYCODE) as u16;
+                Some(EventType::KeyRelease(key_from_code(code)))
+            }
+            K_CG_EVENT_FLAGS_CHANGED => {
+                let code =
+                    CGEventGetIntegerValueField(cg_event, K_CG_KEYBOARD_EVENT_KEYCODE) as u16;
+                let flags = CGEventGetFlags(cg_event);
+                let key = key_from_code(code);
+                modifier_pressed(code, flags).map(|down| {
+                    if down {
+                        EventType::KeyPress(key)
+                    } else {
+                        EventType::KeyRelease(key)
+                    }
+                })
+            }
+            K_CG_EVENT_SCROLL_WHEEL => {
+                let delta_y = CGEventGetIntegerValueField(cg_event, K_CG_SCROLL_WHEEL_DELTA_AXIS_1);
+                let delta_x = CGEventGetIntegerValueField(cg_event, K_CG_SCROLL_WHEEL_DELTA_AXIS_2);
+                Some(EventType::Wheel { delta_x, delta_y })
+            }
+            _ => None,
+        };
+
+        if let Some(et) = event_type {
+            let ev = Event {
+                time: SystemTime::now(),
+                name: None,
+                event_type: et,
+            };
+            if (ctx.callback)(ev).is_none() {
+                return std::ptr::null_mut();
+            }
+        }
+        cg_event
+    }
+
+    pub fn grab<F>(callback: F) -> anyhow::Result<()>
+    where
+        F: Fn(Event) -> Option<Event> + 'static,
+    {
+        let ctx = Box::new(TapContext {
+            callback: Box::new(callback),
+            tap: AtomicPtr::new(std::ptr::null_mut()),
+        });
+        let ctx_ptr = Box::into_raw(ctx);
+
+        unsafe {
+            let tap = CGEventTapCreate(
+                0, // kCGHIDEventTap
+                0, // kCGHeadInsertEventTap
+                0, // kCGEventTapOptionDefault
+                EVENT_MASK,
+                raw_callback,
+                ctx_ptr as *mut c_void,
+            );
+            if tap.is_null() {
+                drop(Box::from_raw(ctx_ptr));
+                anyhow::bail!(
+                    "input capture failed: EventTapError (grant Accessibility + Input Monitoring)"
+                );
+            }
+            (*ctx_ptr).tap.store(tap, Ordering::Relaxed);
+            let source = CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0);
+            if source.is_null() {
+                drop(Box::from_raw(ctx_ptr));
+                anyhow::bail!("input capture failed: LoopSourceError");
+            }
+            let rl = CFRunLoopGetCurrent();
+            CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
+            CGEventTapEnable(tap, true);
+            CFRunLoopRun();
+        }
+        Ok(())
+    }
+}
+
 /// Active peer session currently attached to the process-wide capture thread.
 pub struct CaptureSession {
     pub tx: Sender<InputEvent>,
@@ -509,7 +874,14 @@ fn run_singleton() -> anyhow::Result<()> {
         }
     };
 
-    rdev::grab(callback).map_err(|e| anyhow::anyhow!("input capture failed: {e:?}"))?;
+    #[cfg(target_os = "macos")]
+    {
+        mac_grab::grab(callback)?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        rdev::grab(callback).map_err(|e| anyhow::anyhow!("input capture failed: {e:?}"))?;
+    }
     Ok(())
 }
 
