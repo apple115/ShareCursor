@@ -89,14 +89,15 @@ mod mac_pasteboard {
         }
     }
 
-    /// Read PNG bytes from `NSPasteboard` (`public.png`) and decode to RGBA.
-    pub fn read_png() -> Option<(u32, u32, Vec<u8>)> {
+    /// Read encoded image bytes from `NSPasteboard` for the given UTI (e.g.
+    /// `public.png`, `public.jpeg`) and decode to RGBA.
+    fn read_type(uti: &std::ffi::CStr, fmt: image::ImageFormat) -> Option<(u32, u32, Vec<u8>)> {
         let bytes = unsafe {
             let pb = general_pasteboard();
             if pb.is_null() {
                 return None;
             }
-            let key = CFStringCreateWithCString(std::ptr::null(), c"public.png".as_ptr(), 0);
+            let key = CFStringCreateWithCString(std::ptr::null(), uti.as_ptr(), 0);
             if key.is_null() {
                 return None;
             }
@@ -118,16 +119,22 @@ mod mac_pasteboard {
             }
             std::slice::from_raw_parts(ptr, len as usize).to_vec()
         };
-        let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).ok()?;
+        let img = image::load_from_memory_with_format(&bytes, fmt).ok()?;
         let rgba = img.into_rgba8();
         let (w, h) = rgba.dimensions();
         Some((w, h, rgba.into_raw()))
+    }
+
+    /// Read PNG or JPEG image from `NSPasteboard`.
+    pub fn read_image() -> Option<(u32, u32, Vec<u8>)> {
+        read_type(c"public.png", image::ImageFormat::Png)
+            .or_else(|| read_type(c"public.jpeg", image::ImageFormat::Jpeg))
     }
 }
 
 fn read_clipboard_image(clipboard: &mut Clipboard) -> Option<(u32, u32, Vec<u8>)> {
     #[cfg(target_os = "macos")]
-    if let Some(img) = mac_pasteboard::read_png() {
+    if let Some(img) = mac_pasteboard::read_image() {
         return Some(img);
     }
     clipboard
