@@ -54,11 +54,56 @@ pub fn send_file(addr: SocketAddr, path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Stream `path` into an already-open bulk-channel sender (`FileBegin` →
+/// 64 KiB `FileChunk`s → `FileEnd`). Used by clipboard file sync over the
+/// encrypted peer session.
+#[allow(dead_code)]
+pub fn stream_file(path: &Path, out: &std::sync::mpsc::Sender<BulkMsg>) -> anyhow::Result<()> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() {
+        anyhow::bail!("not a regular file: {}", path.display());
+    }
+    let size = meta.len();
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file.bin".into());
+    let id = rand_id();
+
+    out.send(BulkMsg::FileBegin {
+        id,
+        name: name.clone(),
+        size,
+    })
+    .map_err(|_| anyhow::anyhow!("bulk channel closed"))?;
+
+    let mut file = File::open(path)?;
+    let mut buf = vec![0u8; CHUNK];
+    let mut offset = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        out.send(BulkMsg::FileChunk {
+            id,
+            offset,
+            data: buf[..n].to_vec(),
+        })
+        .map_err(|_| anyhow::anyhow!("bulk channel closed"))?;
+        offset += n as u64;
+    }
+    out.send(BulkMsg::FileEnd { id })
+        .map_err(|_| anyhow::anyhow!("bulk channel closed"))?;
+    tracing::info!(%name, size, "clipboard file streamed");
+    Ok(())
+}
+
 /// Reassembles incoming files into `dir`. Reused by the server's bulk reader
 /// and by tests.
 pub struct FileReceiver {
     dir: PathBuf,
-    open: HashMap<u64, (File, String)>,
+    open: HashMap<u64, (File, PathBuf)>,
 }
 
 impl FileReceiver {
@@ -71,7 +116,19 @@ impl FileReceiver {
 
     /// Feed one bulk message. Non-file messages are ignored (returns `false`).
     /// Returns `true` if the message was a file message we handled.
+    #[allow(dead_code)]
     pub fn handle(&mut self, msg: &BulkMsg) -> anyhow::Result<bool> {
+        let handled = matches!(
+            msg,
+            BulkMsg::FileBegin { .. } | BulkMsg::FileChunk { .. } | BulkMsg::FileEnd { .. }
+        );
+        self.handle_with_path(msg)?;
+        Ok(handled)
+    }
+
+    /// Feed one bulk message. Returns `Ok(Some(dest_path))` when a file
+    /// finishes (`FileEnd`) and has been flushed to disk.
+    pub fn handle_with_path(&mut self, msg: &BulkMsg) -> anyhow::Result<Option<PathBuf>> {
         match msg {
             BulkMsg::FileBegin { id, name, size } => {
                 fs::create_dir_all(&self.dir)?;
@@ -79,24 +136,25 @@ impl FileReceiver {
                 let file = File::create(&dest)?;
                 file.set_len(*size)?;
                 tracing::info!(name = %name, size, path = %dest.display(), "receiving file");
-                self.open.insert(*id, (file, name.clone()));
-                Ok(true)
+                self.open.insert(*id, (file, dest));
+                Ok(None)
             }
             BulkMsg::FileChunk { id, offset, data } => {
                 if let Some((file, _)) = self.open.get_mut(id) {
                     file.seek(SeekFrom::Start(*offset))?;
                     file.write_all(data)?;
                 }
-                Ok(true)
+                Ok(None)
             }
             BulkMsg::FileEnd { id } => {
-                if let Some((file, name)) = self.open.remove(id) {
+                if let Some((file, dest)) = self.open.remove(id) {
                     file.sync_all()?;
-                    tracing::info!(%name, "file complete");
+                    tracing::info!(path = %dest.display(), "file complete");
+                    return Ok(Some(dest));
                 }
-                Ok(true)
+                Ok(None)
             }
-            _ => Ok(false),
+            _ => Ok(None),
         }
     }
 }

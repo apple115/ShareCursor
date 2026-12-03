@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use sharecursor_protocol::crypto::{Role, Session};
-use sharecursor_protocol::{BulkMsg, ClipboardData, Edge, InputEvent, InputMsg};
+use sharecursor_protocol::{BulkMsg, Edge, InputEvent, InputMsg};
 
 /// A batch that releases every modifier key on the client. Sent on every
 /// control hand-off so a modifier held during the switch can't stay stuck down
@@ -384,7 +384,7 @@ fn serve_bulk(
 ) -> anyhow::Result<()> {
     let last = clipboard::shared_last();
     let (out_tx, out_rx) = mpsc::channel::<BulkMsg>();
-    let (in_tx, in_rx) = mpsc::channel::<ClipboardData>();
+    let (in_tx, in_rx) = mpsc::channel::<clipboard::Incoming>();
 
     // Send our own screen size first (client → server), before any other frame,
     // so the encrypted send-counter stays in sync with the peer's recv-counter.
@@ -408,22 +408,26 @@ fn serve_bulk(
     let watch_alive = alive.clone();
     std::thread::spawn(move || clipboard::watch(out_tx, last, watch_alive));
 
-    let mut receiver = FileReceiver::new("received");
+    let mut receiver = FileReceiver::new(std::env::temp_dir().join("sharecursor-clipboard"));
     let mut rconn = conn;
     loop {
         match rconn.recv() {
             Ok(BulkMsg::Clipboard(data)) => {
-                let _ = in_tx.send(data);
+                let _ = in_tx.send(clipboard::Incoming::Data(data));
             }
             Ok(
                 msg @ (BulkMsg::FileBegin { .. }
                 | BulkMsg::FileChunk { .. }
                 | BulkMsg::FileEnd { .. }),
-            ) => {
-                if let Err(e) = receiver.handle(&msg) {
+            ) => match receiver.handle_with_path(&msg) {
+                Ok(Some(dest_path)) => {
+                    let _ = in_tx.send(clipboard::Incoming::Files(vec![dest_path]));
+                }
+                Ok(None) => {}
+                Err(e) => {
                     tracing::warn!(error = %e, "file receive failed");
                 }
-            }
+            },
             // Peer's Hello: its screen size (kept LIVE for the offset maths,
             // Deskflow's DINF pattern) and optionally its monitor arrangement —
             // adopt the mirrored version so the layout is only ever configured

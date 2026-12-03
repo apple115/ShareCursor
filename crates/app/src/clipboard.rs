@@ -19,6 +19,7 @@
 use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -30,6 +31,17 @@ use sharecursor_protocol::{BulkMsg, ClipboardData};
 /// Keep raw RGBA clipboard payloads safely below `bulk::MAX_FRAME` (64 MiB)
 /// so a huge multi-monitor screenshot never tears down the TCP bulk channel.
 const MAX_IMAGE_RGBA_BYTES: usize = 56 * 1024 * 1024;
+
+/// Safety limits for automatic clipboard file sync (Cmd+C / Ctrl+C on files):
+/// up to 20 regular files, at most 200 MiB each.
+const MAX_CLIPBOARD_FILES: usize = 20;
+const MAX_CLIPBOARD_FILE_BYTES: u64 = 200 * 1024 * 1024;
+
+/// Remote clipboard item to apply locally.
+pub(crate) enum Incoming {
+    Data(ClipboardData),
+    Files(Vec<PathBuf>),
+}
 
 /// macOS pasteboard helpers: `arboard 3.6` only checks `NSPasteboardTypeTIFF`,
 /// missing `public.png` (`NSPasteboardTypePNG`) written by macOS screenshots
@@ -179,6 +191,7 @@ fn fit_image_limit(mut w: u32, mut h: u32, mut rgba: Vec<u8>) -> (u32, u32, Vec<
 pub(crate) struct ClipboardState {
     last_text: Option<String>,
     last_image: Option<u64>,
+    last_files: Option<Vec<PathBuf>>,
     /// Ignore watcher reads briefly right after `apply()` writes the clipboard,
     /// because macOS/Windows may re-encode RGBA (premultiplied alpha / sRGB)
     /// and yield slightly different bytes on immediate read-back.
@@ -226,6 +239,11 @@ pub(crate) fn watch(out: Sender<BulkMsg>, shared: LastSeen, alive: Arc<AtomicBoo
     {
         let _io = shared.io_lock.lock().unwrap();
         let mut st = shared.state.lock().unwrap();
+        if let Ok(files) = clipboard.get().file_list() {
+            if !files.is_empty() {
+                st.last_files = Some(files);
+            }
+        }
         if let Some((w, h, rgba)) = read_clipboard_image(&mut clipboard) {
             st.last_image = Some(hash_image(w, h, &rgba));
         }
@@ -268,41 +286,77 @@ pub(crate) fn watch(out: Sender<BulkMsg>, shared: LastSeen, alive: Arc<AtomicBoo
             last_change_count = cur;
         }
 
-        let msg_to_send = {
+        enum Outgoing {
+            Msg(BulkMsg),
+            Files(Vec<PathBuf>),
+        }
+
+        let item_to_send = {
             let _io = shared.io_lock.lock().unwrap();
 
-            // Check image FIRST: screenshots and copied web images often carry
-            // both an image and a fallback filename/URL text on the clipboard.
+            // 1. Check copied files FIRST (Finder Cmd+C / Explorer Ctrl+C):
+            //    copied files often also populate fallback text/icon entries.
             let mut outgoing = None;
-            if let Some((w, h, rgba)) = read_clipboard_image(&mut clipboard) {
-                let fp = hash_image(w, h, &rgba);
-                let mut st = shared.state.lock().unwrap();
-                if st.last_image != Some(fp) {
-                    st.last_image = Some(fp);
-                    let (sw, sh, srgba) = fit_image_limit(w, h, rgba);
-                    if srgba.len() <= MAX_IMAGE_RGBA_BYTES {
-                        tracing::info!(
-                            width = sw,
-                            height = sh,
-                            bytes = srgba.len(),
-                            "sending clipboard image"
-                        );
-                        outgoing = Some(BulkMsg::Clipboard(ClipboardData::Image {
-                            width: sw,
-                            height: sh,
-                            rgba: srgba,
-                        }));
+            if let Ok(files) = clipboard.get().file_list() {
+                if !files.is_empty() {
+                    let mut st = shared.state.lock().unwrap();
+                    if st.last_files.as_ref() != Some(&files) {
+                        st.last_files = Some(files.clone());
+                        let valid: Vec<PathBuf> = files
+                            .into_iter()
+                            .filter(|p| {
+                                std::fs::metadata(p)
+                                    .map(|m| m.is_file() && m.len() <= MAX_CLIPBOARD_FILE_BYTES)
+                                    .unwrap_or(false)
+                            })
+                            .take(MAX_CLIPBOARD_FILES)
+                            .collect();
+                        if !valid.is_empty() {
+                            outgoing = Some(Outgoing::Files(valid));
+                        }
                     } else {
-                        tracing::warn!(
-                            width = sw,
-                            height = sh,
-                            bytes = srgba.len(),
-                            "clipboard image exceeds max frame size; skipping"
-                        );
+                        // Same file list still on clipboard; don't fall through
+                        // to its fallback filename text.
+                        continue;
                     }
                 }
             }
 
+            // 2. Check image next: screenshots and copied web images often carry
+            //    both an image and a fallback filename/URL text on the clipboard.
+            if outgoing.is_none() {
+                if let Some((w, h, rgba)) = read_clipboard_image(&mut clipboard) {
+                    let fp = hash_image(w, h, &rgba);
+                    let mut st = shared.state.lock().unwrap();
+                    if st.last_image != Some(fp) {
+                        st.last_image = Some(fp);
+                        let (sw, sh, srgba) = fit_image_limit(w, h, rgba);
+                        if srgba.len() <= MAX_IMAGE_RGBA_BYTES {
+                            tracing::info!(
+                                width = sw,
+                                height = sh,
+                                bytes = srgba.len(),
+                                "sending clipboard image"
+                            );
+                            outgoing =
+                                Some(Outgoing::Msg(BulkMsg::Clipboard(ClipboardData::Image {
+                                    width: sw,
+                                    height: sh,
+                                    rgba: srgba,
+                                })));
+                        } else {
+                            tracing::warn!(
+                                width = sw,
+                                height = sh,
+                                bytes = srgba.len(),
+                                "clipboard image exceeds max frame size; skipping"
+                            );
+                        }
+                    }
+                }
+            }
+
+            // 3. Finally check plain text.
             if outgoing.is_none() {
                 if let Ok(text) = clipboard.get_text() {
                     if !text.is_empty() {
@@ -310,7 +364,8 @@ pub(crate) fn watch(out: Sender<BulkMsg>, shared: LastSeen, alive: Arc<AtomicBoo
                         if st.last_text.as_deref() != Some(text.as_str()) {
                             st.last_text = Some(text.clone());
                             tracing::info!(len = text.len(), "sending clipboard text");
-                            outgoing = Some(BulkMsg::Clipboard(ClipboardData::Text(text)));
+                            outgoing =
+                                Some(Outgoing::Msg(BulkMsg::Clipboard(ClipboardData::Text(text))));
                         }
                     }
                 }
@@ -318,16 +373,29 @@ pub(crate) fn watch(out: Sender<BulkMsg>, shared: LastSeen, alive: Arc<AtomicBoo
             outgoing
         };
 
-        if let Some(msg) = msg_to_send {
-            if out.send(msg).is_err() {
-                break;
+        match item_to_send {
+            Some(Outgoing::Msg(msg)) => {
+                if out.send(msg).is_err() {
+                    break;
+                }
             }
+            Some(Outgoing::Files(paths)) => {
+                for p in paths {
+                    if let Err(e) = crate::filexfer::stream_file(&p, &out) {
+                        tracing::warn!(path = %p.display(), error = %e, "failed to send clipboard file");
+                        if e.to_string().contains("closed") {
+                            return;
+                        }
+                    }
+                }
+            }
+            None => {}
         }
     }
 }
 
 /// Apply remote clipboard messages arriving on `inbox` to the local clipboard.
-pub(crate) fn apply(inbox: Receiver<ClipboardData>, shared: LastSeen) {
+pub(crate) fn apply(inbox: Receiver<Incoming>, shared: LastSeen) {
     let mut clipboard = match Clipboard::new() {
         Ok(c) => c,
         Err(e) => {
@@ -336,10 +404,10 @@ pub(crate) fn apply(inbox: Receiver<ClipboardData>, shared: LastSeen) {
         }
     };
 
-    while let Ok(data) = inbox.recv() {
+    while let Ok(item) = inbox.recv() {
         let _io = shared.io_lock.lock().unwrap();
-        match data {
-            ClipboardData::Text(text) => {
+        match item {
+            Incoming::Data(ClipboardData::Text(text)) => {
                 {
                     let mut st = shared.state.lock().unwrap();
                     st.last_text = Some(text.clone());
@@ -366,11 +434,11 @@ pub(crate) fn apply(inbox: Receiver<ClipboardData>, shared: LastSeen) {
                     shared.state.lock().unwrap().suppress_until = None;
                 }
             }
-            ClipboardData::Image {
+            Incoming::Data(ClipboardData::Image {
                 width,
                 height,
                 rgba,
-            } => {
+            }) => {
                 let fp = hash_image(width, height, &rgba);
                 {
                     let mut st = shared.state.lock().unwrap();
@@ -404,6 +472,36 @@ pub(crate) fn apply(inbox: Receiver<ClipboardData>, shared: LastSeen) {
                         Err(e) => {
                             if attempt == 4 {
                                 tracing::warn!(error = %e, "failed to set clipboard image");
+                            } else {
+                                std::thread::sleep(Duration::from_millis(40));
+                            }
+                        }
+                    }
+                }
+                if !ok {
+                    shared.state.lock().unwrap().suppress_until = None;
+                }
+            }
+            Incoming::Files(paths) => {
+                {
+                    let mut st = shared.state.lock().unwrap();
+                    st.last_files = Some(paths.clone());
+                    st.suppress_until = Some(Instant::now() + Duration::from_millis(1500));
+                }
+                let mut ok = false;
+                for attempt in 0..5 {
+                    match clipboard.set().file_list(&paths) {
+                        Ok(()) => {
+                            ok = true;
+                            if let Ok(readback) = clipboard.get().file_list() {
+                                shared.state.lock().unwrap().last_files = Some(readback);
+                            }
+                            tracing::info!(count = paths.len(), "applied remote clipboard files");
+                            break;
+                        }
+                        Err(e) => {
+                            if attempt == 4 {
+                                tracing::warn!(error = %e, "failed to set clipboard files");
                             } else {
                                 std::thread::sleep(Duration::from_millis(40));
                             }
