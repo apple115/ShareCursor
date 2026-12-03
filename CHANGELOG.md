@@ -7,6 +7,17 @@ All notable changes to ShareCursor are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.6.5] - 2026-12-03
+
+### Fixed
+- **macOS mouse long-press & drag completely broken** — `rdev 0.5.3` omitted
+  `LeftMouseDragged` / `RightMouseDragged` / `OtherMouseDragged` from its macOS
+  event conversion, dropping all pointer movement while any mouse button was
+  held (breaking screenshots, window dragging, and text selection on Windows).
+  Replaced macOS `rdev::grab` with a native `CGEventTap` that captures all
+  mouse drag events, middle/extra mouse buttons, full modifier bitmasks, and
+  automatically re-enables itself if macOS disables the tap on timeout.
+
 ## [0.6.4] - 2026-12-02
 
 ### Added
