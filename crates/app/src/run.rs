@@ -13,7 +13,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use sharecursor_protocol::crypto::{Role, Session};
 use sharecursor_protocol::{BulkMsg, ClipboardData, Edge, InputEvent, InputMsg};
@@ -501,6 +501,9 @@ fn run_peer_input(
     let control = &sh.control;
     let mut injector = crate::emit::Injector::new()?;
     let mut prev_my_away = false;
+    let mut away_since: Option<Instant> = None;
+    let mut last_away_ping = Instant::now();
+    let mut last_udp_rx = Instant::now();
     let mut idle_ticks: u32 = 0;
     let mut cfg_ticks: u32 = 0;
     let mut buf = [0u8; 2048];
@@ -508,6 +511,36 @@ fn run_peer_input(
         if !control.is_connected() {
             tracing::info!("peer disconnected; ending input session");
             return Ok(());
+        }
+        // Dead-man's switch: while our pointer is on the peer (`my_away`),
+        // actively ping every 500ms; if we hear NO UDP packet from the peer
+        // for 3 seconds, automatically reclaim local mouse/keyboard so the
+        // user can NEVER stay locked out if the peer stalls or drops UDP.
+        if control.my_away.load(Ordering::Relaxed) {
+            let now = Instant::now();
+            if let Some(p) = peer {
+                if now.duration_since(last_away_ping) >= Duration::from_millis(500) {
+                    last_away_ping = now;
+                    let _ = udp.send_to(
+                        InputMsg::Ping {
+                            nonce: 0,
+                            echo_nanos: 0,
+                        },
+                        p,
+                    );
+                }
+            }
+            if away_since.is_some_and(|t| now.duration_since(t) >= Duration::from_secs(3))
+                && now.duration_since(last_udp_rx) >= Duration::from_secs(3)
+            {
+                control.my_away.store(false, Ordering::Relaxed);
+                control.arm_cooldown(EDGE_COOLDOWN);
+                *control.return_to.lock().unwrap() = None;
+                capture::ensure_cursor_visible();
+                away_since = None;
+                prev_my_away = false;
+                tracing::warn!("peer UDP unresponsive for 3s; auto-reclaimed local cursor");
+            }
         }
         // "Connect first, arrange after": watch the config; when the settings
         // window saves, reload the arrangement live + push it to the peer.
@@ -524,6 +557,7 @@ fn run_peer_input(
         }
         // ---- receive from the peer ----
         if let Ok(Some((pkt, from))) = udp.recv(&mut buf) {
+            last_udp_rx = Instant::now();
             if peer != Some(from) {
                 tracing::info!(%from, "peer input channel online");
                 peer = Some(from);
@@ -544,22 +578,27 @@ fn run_peer_input(
                 InputMsg::PointerEnter { edge, pos, span } => {
                     if control.my_away.swap(false, Ordering::Relaxed) {
                         prev_my_away = false; // crossed paths: mine implicitly came home
+                        away_since = None;
                     }
-                    control.peer_away.store(true, Ordering::Relaxed);
-                    control.host_armed.store(false, Ordering::Relaxed);
+                    let already_visiting = control.peer_away.swap(true, Ordering::Relaxed);
                     *control.host_span.lock().unwrap() = Some((edge, span));
-                    let (ex, ey) = entry_point_in(sh.bounds, edge, pos);
-                    let _ = injector.move_to(ex, ey);
-                    tracing::info!(?edge, ex, ey, "peer pointer entered my screen");
+                    if !already_visiting {
+                        control.host_armed.store(false, Ordering::Relaxed);
+                        let (ex, ey) = entry_point_in(sh.bounds, edge, pos);
+                        let _ = injector.move_to(ex, ey);
+                        tracing::info!(?edge, ex, ey, "peer pointer entered my screen");
+                    }
                 }
                 InputMsg::Pong { .. } => {}
                 // An away-state ends.
                 InputMsg::PointerEnd { pos } => {
                     if control.my_away.swap(false, Ordering::Relaxed) {
                         prev_my_away = false;
+                        away_since = None;
                         control.arm_cooldown(EDGE_COOLDOWN);
                         let border = sh.border.lock().unwrap().unwrap_or(Edge::Right);
                         *control.return_to.lock().unwrap() = pos.map(|p| (border, p));
+                        capture::ensure_cursor_visible();
                         // macOS re-shows + warps in capture; elsewhere warp here.
                         #[cfg(not(target_os = "macos"))]
                         if let Some(p) = pos {
@@ -612,6 +651,9 @@ fn run_peer_input(
                         pos: Some(map_to_client(perp, offset, cdim)),
                     }
                 };
+                // Send PointerEnd twice so a single dropped UDP packet cannot
+                // strand the peer in `my_away = true`.
+                let _ = udp.send_to(msg.clone(), p);
                 let _ = udp.send_to(msg, p);
             }
             *control.host_span.lock().unwrap() = None;
@@ -620,6 +662,7 @@ fn run_peer_input(
         // ---- capture: my pointer went away / was reclaimed ----
         let my_away = control.my_away.load(Ordering::Relaxed);
         if my_away != prev_my_away {
+            away_since = my_away.then(Instant::now);
             if let Some(p) = peer {
                 let _ = udp.send_to(release_all_modifiers(), p);
                 if my_away {
@@ -647,14 +690,15 @@ fn run_peer_input(
                             )
                         }
                     };
-                    let _ = udp.send_to(
-                        InputMsg::PointerEnter {
-                            edge: opposite(edge_out),
-                            pos,
-                            span,
-                        },
-                        p,
-                    );
+                    let enter = InputMsg::PointerEnter {
+                        edge: opposite(edge_out),
+                        pos,
+                        span,
+                    };
+                    // Send twice so a single dropped UDP packet cannot leave
+                    // us in `my_away = true` while the peer never got PointerEnter.
+                    let _ = udp.send_to(enter.clone(), p);
+                    let _ = udp.send_to(enter, p);
                 } else {
                     // Hotkey reclaim — tell the peer the visit ended.
                     let _ = udp.send_to(InputMsg::PointerEnd { pos: None }, p);

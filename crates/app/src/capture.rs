@@ -496,6 +496,13 @@ mod mac_grab {
     }
 }
 
+/// Ensure the local OS cursor is visible (used when reclaiming control from
+/// outside the capture callback, e.g. on disconnect or UDP dead-man timeout).
+pub fn ensure_cursor_visible() {
+    #[cfg(target_os = "macos")]
+    mac_cursor::show_cursor();
+}
+
 /// Active peer session currently attached to the process-wide capture thread.
 pub struct CaptureSession {
     pub tx: Sender<InputEvent>,
@@ -579,12 +586,14 @@ fn run_singleton() -> anyhow::Result<()> {
     let awaiting_warp = AtomicBool::new(false);
     #[cfg(target_os = "macos")]
     mac_cursor::zero_suppression();
-    // Reliable escape hotkey: BOTH Shift keys held together toggles control.
-    // Works on every keyboard and (unlike F12 on macOS, which is a media key)
-    // is captured reliably by rdev. This is the "get me unstuck" combo.
+    // Reliable escape hotkeys:
+    //  1. BOTH Shift keys held together toggles control.
+    //  2. Triple-tap Escape within 800ms unconditionally reclaims local control
+    //     ("panic escape" — everyone instinctively mashes Esc if stuck).
     let lshift = AtomicBool::new(false);
     let rshift = AtomicBool::new(false);
     let combo_done = AtomicBool::new(false);
+    let esc_taps: Mutex<Vec<std::time::Instant>> = Mutex::new(Vec::new());
 
     let toggle = move |control: &Control| {
         if control.my_away.load(Ordering::Relaxed) {
@@ -658,6 +667,22 @@ fn run_singleton() -> anyhow::Result<()> {
             && !combo_done.swap(true, Ordering::Relaxed)
         {
             toggle(control);
+        }
+
+        // Triple-tap Escape within 800ms unconditionally reclaims local control.
+        if let EventType::KeyPress(rdev::Key::Escape) = event.event_type {
+            let now = std::time::Instant::now();
+            let mut taps = esc_taps.lock().unwrap();
+            taps.retain(|t| now.duration_since(*t) <= std::time::Duration::from_millis(800));
+            taps.push(now);
+            if taps.len() >= 3 && control.my_away.swap(false, Ordering::Relaxed) {
+                taps.clear();
+                control.arm_cooldown(EDGE_COOLDOWN);
+                *control.return_to.lock().unwrap() = None;
+                ensure_cursor_visible();
+                tracing::warn!("pointer force-reclaimed (triple Escape)");
+                return Some(event);
+            }
         }
 
         // F12 also toggles (works well on Windows where it's a real F-key).
