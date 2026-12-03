@@ -7,6 +7,23 @@ All notable changes to ShareCursor are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.6.7] - 2026-12-03
+
+### Fixed
+- **macOS screenshot & PNG clipboard sync** — `arboard 3.6` only checked
+  `NSPasteboardTypeTIFF`, missing `public.png` written by macOS screenshots
+  (`Cmd+Ctrl+Shift+4`), WeChat, Snipaste, and browsers. Added direct
+  `NSPasteboard` `public.png` reading, `changeCount` polling optimization, and
+  automatic 2× downscaling for oversized Retina screenshots (>56 MiB raw RGBA).
+- **Windows silent crash (`clamp(0, -1)` panic)** — guarded `entry_point`,
+  `map_to_client`, and `map_to_server` against zero peer dimensions before
+  `Hello` arrives.
+
+### Added
+- **Persistent runtime & panic log file** — writes logs and Rust panic
+  backtraces to `sharecursor.log` alongside `config.toml` on both macOS and
+  Windows (auto-truncated at 2 MiB).
+
 ## [0.6.6] - 2026-12-03
 
 ### Fixed
