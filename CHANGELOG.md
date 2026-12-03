@@ -7,6 +7,16 @@ All notable changes to ShareCursor are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.6.8] - 2026-12-03
+
+### Added
+- **Cross-machine file copy & paste** — press `Cmd+C` on a file in macOS Finder
+  and `Ctrl+V` in Windows Explorer (or vice versa). Regular files up to 200 MiB
+  stream over the encrypted TCP bulk channel into a temporary staging folder
+  and are placed directly onto the receiver's clipboard (`arboard` file list).
+- **macOS `public.jpeg` clipboard support** — macOS image clipboard now reads
+  `public.png` → `public.jpeg` → `public.tiff` in priority order.
+
 ## [0.6.7] - 2026-12-03
 
 ### Fixed

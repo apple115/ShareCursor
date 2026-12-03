@@ -2479,6 +2479,8 @@ dependencies = [
  "num-traits",
  "png 0.18.1",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -4014,7 +4016,7 @@ dependencies = [
 
 [[package]]
 name = "sharecursor"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "anyhow",
  "arboard",
@@ -4039,7 +4041,7 @@ dependencies = [
 
 [[package]]
 name = "sharecursor-protocol"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "chacha20poly1305",
  "hkdf",
