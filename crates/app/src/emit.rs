@@ -195,22 +195,8 @@ impl Injector {
                 }
             }
             InputEvent::Key { key, pressed } => {
-                // Cross-platform modifier swap (standard KVM behaviour): the
-                // Mac's Cmd acts as Ctrl on Windows (Cmd+C → Ctrl+C, and NOT
-                // Win+C — which used to pop Copilot), and the PC's Ctrl acts as
-                // Cmd on macOS (Ctrl+C → Cmd+C).
-                #[cfg(target_os = "windows")]
-                let key = match key {
-                    sharecursor_protocol::Key::LMeta => sharecursor_protocol::Key::LCtrl,
-                    sharecursor_protocol::Key::RMeta => sharecursor_protocol::Key::RCtrl,
-                    k => k,
-                };
-                #[cfg(target_os = "macos")]
-                let key = match key {
-                    sharecursor_protocol::Key::LCtrl => sharecursor_protocol::Key::LMeta,
-                    sharecursor_protocol::Key::RCtrl => sharecursor_protocol::Key::RMeta,
-                    k => k,
-                };
+                // Pass keys through 1:1 without rewriting modifiers so
+                // Cmd/Win (Meta) and Control always reach the peer intact.
                 if let Some(k) = keymap::to_enigo(key) {
                     let dir = if pressed {
                         Direction::Press
