@@ -217,16 +217,29 @@ pub enum BulkMsg {
     Heartbeat,
 }
 
+/// Encoded image format carried in [`ClipboardData::EncodedImage`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ImageFormat {
+    Png,
+    Jpeg,
+}
+
 /// Clipboard payloads we understand.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ClipboardData {
     Text(String),
     /// Raw RGBA image (8 bits per channel), matching what the OS clipboard
-    /// APIs hand us — no image codec needed on either end.
+    /// APIs hand us — kept for backwards compatibility and small images.
     Image {
         width: u32,
         height: u32,
         rgba: Vec<u8>,
+    },
+    /// Compressed image bytes (PNG/JPEG) sent directly without decoding to
+    /// raw RGBA — 10x-100x smaller on the wire for desktop screenshots.
+    EncodedImage {
+        format: ImageFormat,
+        bytes: Vec<u8>,
     },
 }
 
@@ -243,6 +256,10 @@ impl InputPacket {
     pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
         postcard::to_allocvec(self).map_err(ProtoError::Encode)
     }
+    /// Zero-allocation encode into a caller-provided slice.
+    pub fn encode_into<'a>(&self, buf: &'a mut [u8]) -> Result<&'a mut [u8], ProtoError> {
+        postcard::to_slice(self, buf).map_err(ProtoError::Encode)
+    }
     pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
         postcard::from_bytes(bytes).map_err(ProtoError::Decode)
     }
@@ -251,6 +268,17 @@ impl InputPacket {
 impl BulkMsg {
     pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
         postcard::to_allocvec(self).map_err(ProtoError::Encode)
+    }
+    /// Append the postcard encoding directly into a reusable buffer.
+    pub fn encode_into_vec(&self, buf: &mut Vec<u8>) -> Result<(), ProtoError> {
+        let taken = std::mem::take(buf);
+        match postcard::to_extend(self, taken) {
+            Ok(out) => {
+                *buf = out;
+                Ok(())
+            }
+            Err(e) => Err(ProtoError::Encode(e)),
+        }
     }
     pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
         postcard::from_bytes(bytes).map_err(ProtoError::Decode)

@@ -15,11 +15,14 @@
 //!    (the cardinal AEAD rule). ChaCha is fast in software, keeping input lag
 //!    negligible even at high polling rates.
 
-use chacha20poly1305::aead::{Aead, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
+use chacha20poly1305::aead::{Aead, AeadInPlace, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce, Tag};
 use hkdf::Hkdf;
 use sha2::Sha256;
 use x25519_dalek::{EphemeralSecret, PublicKey};
+
+/// Length of the Poly1305 authentication tag appended to every ciphertext.
+pub const TAG_LEN: usize = 16;
 
 /// Which side of the handshake we are. Decides send/recv key orientation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,6 +176,51 @@ impl Session {
             )
             .map_err(|_| CryptoError::Decrypt)
     }
+
+    /// Zero-allocation in-place encryption on a caller-provided slice.
+    /// Encrypts `buf[..msg_len]` in place and writes the 16-byte tag into
+    /// `buf[msg_len..msg_len + TAG_LEN]`. Returns `msg_len + TAG_LEN`.
+    ///
+    /// Panics if `buf.len() < msg_len + TAG_LEN`.
+    pub fn seal_in_place(&self, counter: u64, aad: &[u8], buf: &mut [u8], msg_len: usize) -> usize {
+        let tag = self
+            .send
+            .encrypt_in_place_detached(&nonce(counter), aad, &mut buf[..msg_len])
+            .expect("chacha20poly1305 encryption is infallible for valid input");
+        buf[msg_len..msg_len + TAG_LEN].copy_from_slice(&tag);
+        msg_len + TAG_LEN
+    }
+
+    /// Zero-allocation in-place decryption on a caller-provided slice containing
+    /// `ciphertext || tag`. Returns the decrypted plaintext slice on success.
+    pub fn open_in_place<'a>(
+        &self,
+        counter: u64,
+        aad: &[u8],
+        buf: &'a mut [u8],
+    ) -> Result<&'a [u8], CryptoError> {
+        if buf.len() < TAG_LEN {
+            return Err(CryptoError::Decrypt);
+        }
+        let ct_len = buf.len() - TAG_LEN;
+        let (ct, tag_bytes) = buf.split_at_mut(ct_len);
+        let tag = Tag::from_slice(tag_bytes);
+        self.recv
+            .decrypt_in_place_detached(&nonce(counter), aad, ct, tag)
+            .map_err(|_| CryptoError::Decrypt)?;
+        Ok(&*ct)
+    }
+
+    /// In-place encryption for a growable `Vec<u8>` where the plaintext lives at
+    /// `buf[offset..]`. Encrypts `buf[offset..]` in place and appends the
+    /// 16-byte authentication tag.
+    pub fn seal_in_place_vec(&self, counter: u64, aad: &[u8], buf: &mut Vec<u8>, offset: usize) {
+        let tag = self
+            .send
+            .encrypt_in_place_detached(&nonce(counter), aad, &mut buf[offset..])
+            .expect("chacha20poly1305 encryption is infallible for valid input");
+        buf.extend_from_slice(&tag);
+    }
 }
 
 /// Build a 96-bit nonce from a 64-bit counter (top 4 bytes zero).
@@ -254,5 +302,24 @@ mod tests {
         let ct = alice.seal(1, b"", b"1234567890");
         // ChaCha20-Poly1305 adds a fixed 16-byte tag, nothing more.
         assert_eq!(ct.len(), 10 + 16);
+    }
+
+    #[test]
+    fn in_place_roundtrip_and_tamper_check() {
+        let (alice, bob) = established(b"pw", b"pw");
+        let mut buf = [0u8; 64];
+        let msg = b"zero-alloc mouse move";
+        buf[..msg.len()].copy_from_slice(msg);
+        let ct_len = alice.seal_in_place(42, b"aad", &mut buf, msg.len());
+        assert_eq!(ct_len, msg.len() + TAG_LEN);
+        // Must match allocating `seal` byte-for-byte.
+        assert_eq!(&buf[..ct_len], alice.seal(42, b"aad", msg).as_slice());
+
+        let pt = bob.open_in_place(42, b"aad", &mut buf[..ct_len]).unwrap();
+        assert_eq!(pt, msg);
+
+        // Tampered ciphertext is rejected.
+        buf[0] ^= 1;
+        assert!(bob.open_in_place(42, b"aad", &mut buf[..ct_len]).is_err());
     }
 }

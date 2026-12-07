@@ -48,6 +48,10 @@ pub struct Control {
     /// edge before a return-crossing is allowed — otherwise it bounces straight
     /// back out (jitter/ping-pong at the border).
     pub host_armed: AtomicBool,
+    /// Set by the UDP receiver thread when a remote `PointerEnter`/`PointerEnd`
+    /// cleared `my_away`, so the sender thread syncs `prev_my_away = false`
+    /// without echoing a redundant `PointerEnd` back to the peer.
+    pub remote_reclaimed: AtomicBool,
     /// Do not start a new outgoing edge hand-off until this instant has passed.
     cooldown_until: Mutex<Option<Instant>>,
 }
@@ -63,6 +67,7 @@ impl Control {
             send_peer_home: Mutex::new(None),
             host_span: Mutex::new(None),
             host_armed: AtomicBool::new(false),
+            remote_reclaimed: AtomicBool::new(false),
             cooldown_until: Mutex::new(None),
         }
     }
@@ -94,6 +99,7 @@ impl Control {
             self.my_away.store(false, Ordering::Relaxed);
             self.peer_away.store(false, Ordering::Relaxed);
             self.host_armed.store(false, Ordering::Relaxed);
+            self.remote_reclaimed.store(false, Ordering::Relaxed);
             *self.entry.lock().unwrap() = None;
             *self.return_to.lock().unwrap() = None;
             *self.send_peer_home.lock().unwrap() = None;

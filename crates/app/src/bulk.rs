@@ -14,6 +14,10 @@ use sharecursor_protocol::BulkMsg;
 /// Max frame size we will accept, to avoid unbounded allocations from a peer.
 const MAX_FRAME: u32 = 64 * 1024 * 1024; // 64 MiB
 
+/// Keep reusable frame buffers capped at 2 MiB between messages so a one-off
+/// huge screenshot doesn't hold 50 MiB of RSS forever.
+const RETAIN_BUF_CAP: usize = 2 * 1024 * 1024;
+
 /// A framed connection over a TCP stream, optionally ChaCha20-Poly1305 sealed.
 ///
 /// When encrypted, the counter used for each record's nonce is *implicit*: TCP
@@ -25,6 +29,8 @@ pub struct BulkConn {
     cipher: Option<Arc<Session>>,
     send_ctr: u64,
     recv_ctr: u64,
+    send_buf: Vec<u8>,
+    recv_buf: Vec<u8>,
 }
 
 impl BulkConn {
@@ -35,6 +41,8 @@ impl BulkConn {
             cipher: None,
             send_ctr: 0,
             recv_ctr: 0,
+            send_buf: Vec::new(),
+            recv_buf: Vec::new(),
         })
     }
 
@@ -60,6 +68,8 @@ impl BulkConn {
             cipher: Some(Arc::new(bulk)),
             send_ctr: 0,
             recv_ctr: 0,
+            send_buf: Vec::new(),
+            recv_buf: Vec::new(),
         };
         Ok((conn, input))
     }
@@ -73,6 +83,8 @@ impl BulkConn {
             cipher: self.cipher.clone(),
             send_ctr: 0,
             recv_ctr: 0,
+            send_buf: Vec::new(),
+            recv_buf: Vec::new(),
         })
     }
 
@@ -83,19 +95,22 @@ impl BulkConn {
     }
 
     pub fn send(&mut self, msg: &BulkMsg) -> anyhow::Result<()> {
-        let body = msg.encode()?;
-        let payload = match &self.cipher {
-            Some(session) => {
-                let ct = session.seal(self.send_ctr, &[], &body);
-                self.send_ctr += 1;
-                ct
-            }
-            None => body,
-        };
-        let len = payload.len() as u32;
-        self.stream.write_all(&len.to_be_bytes())?;
-        self.stream.write_all(&payload)?;
-        self.stream.flush()?;
+        // Frame directly into reusable `send_buf`: [4B big-endian len | payload],
+        // encrypting in place and issuing a single `write_all` so TCP_NODELAY
+        // never splits the 4-byte length prefix into its own packet.
+        self.send_buf.clear();
+        self.send_buf.extend_from_slice(&[0u8; 4]);
+        msg.encode_into_vec(&mut self.send_buf)?;
+        if let Some(session) = &self.cipher {
+            session.seal_in_place_vec(self.send_ctr, &[], &mut self.send_buf, 4);
+            self.send_ctr += 1;
+        }
+        let payload_len = (self.send_buf.len() - 4) as u32;
+        self.send_buf[..4].copy_from_slice(&payload_len.to_be_bytes());
+        self.stream.write_all(&self.send_buf)?;
+        if self.send_buf.capacity() > RETAIN_BUF_CAP {
+            self.send_buf = Vec::new();
+        }
         Ok(())
     }
 
@@ -106,18 +121,22 @@ impl BulkConn {
         if len > MAX_FRAME {
             anyhow::bail!("bulk frame too large: {len} bytes");
         }
-        let mut buf = vec![0u8; len as usize];
-        self.stream.read_exact(&mut buf)?;
-        match &self.cipher {
+        self.recv_buf.resize(len as usize, 0);
+        self.stream.read_exact(&mut self.recv_buf)?;
+        let msg = match &self.cipher {
             Some(session) => {
                 let pt = session
-                    .open(self.recv_ctr, &[], &buf)
+                    .open_in_place(self.recv_ctr, &[], &mut self.recv_buf)
                     .map_err(|e| anyhow::anyhow!("bulk decrypt failed: {e}"))?;
                 self.recv_ctr += 1;
-                Ok(BulkMsg::decode(&pt)?)
+                BulkMsg::decode(pt)?
             }
-            None => Ok(BulkMsg::decode(&buf)?),
+            None => BulkMsg::decode(&self.recv_buf)?,
+        };
+        if self.recv_buf.capacity() > RETAIN_BUF_CAP {
+            self.recv_buf = Vec::new();
         }
+        Ok(msg)
     }
 }
 

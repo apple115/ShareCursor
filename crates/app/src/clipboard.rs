@@ -21,16 +21,20 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arboard::{Clipboard, ImageData};
-use sharecursor_protocol::{BulkMsg, ClipboardData};
+use sharecursor_protocol::{BulkMsg, ClipboardData, ImageFormat};
 
-/// Keep raw RGBA clipboard payloads safely below `bulk::MAX_FRAME` (64 MiB)
+/// Keep clipboard payloads safely below `bulk::MAX_FRAME` (64 MiB)
 /// so a huge multi-monitor screenshot never tears down the TCP bulk channel.
 const MAX_IMAGE_RGBA_BYTES: usize = 56 * 1024 * 1024;
+const MAX_ENCODED_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+/// Raw RGBA images larger than this threshold are fast-PNG compressed before
+/// sending over the wire (10x-40x smaller for desktop screenshots).
+const COMPRESS_RGBA_THRESHOLD: usize = 256 * 1024;
 
 /// Safety limits for automatic clipboard file sync (Cmd+C / Ctrl+C on files):
 /// up to 20 regular files, at most 200 MiB each.
@@ -70,6 +74,7 @@ mod mac_pasteboard {
             enc: u32,
         ) -> CFStringRef;
         fn CFRelease(cf: CFTypeRef);
+        fn CFDataCreate(alloc: *const c_void, bytes: *const u8, length: isize) -> CFTypeRef;
         fn CFDataGetLength(the_data: CFTypeRef) -> isize;
         fn CFDataGetBytePtr(the_data: CFTypeRef) -> *const u8;
     }
@@ -101,10 +106,10 @@ mod mac_pasteboard {
         }
     }
 
-    /// Read encoded image bytes from `NSPasteboard` for the given UTI (e.g.
-    /// `public.png`, `public.jpeg`) and decode to RGBA.
-    fn read_type(uti: &std::ffi::CStr, fmt: image::ImageFormat) -> Option<(u32, u32, Vec<u8>)> {
-        let bytes = unsafe {
+    /// Read raw encoded image bytes from `NSPasteboard` for the given UTI (e.g.
+    /// `public.png`, `public.jpeg`) without decoding to RGBA.
+    fn read_raw_type(uti: &std::ffi::CStr) -> Option<Vec<u8>> {
+        unsafe {
             let pb = general_pasteboard();
             if pb.is_null() {
                 return None;
@@ -129,30 +134,88 @@ mod mac_pasteboard {
             if ptr.is_null() {
                 return None;
             }
-            std::slice::from_raw_parts(ptr, len as usize).to_vec()
-        };
-        let img = image::load_from_memory_with_format(&bytes, fmt).ok()?;
-        let rgba = img.into_rgba8();
-        let (w, h) = rgba.dimensions();
-        Some((w, h, rgba.into_raw()))
+            Some(std::slice::from_raw_parts(ptr, len as usize).to_vec())
+        }
     }
 
-    /// Read PNG or JPEG image from `NSPasteboard`.
-    pub fn read_image() -> Option<(u32, u32, Vec<u8>)> {
-        read_type(c"public.png", image::ImageFormat::Png)
-            .or_else(|| read_type(c"public.jpeg", image::ImageFormat::Jpeg))
+    /// Read raw PNG or JPEG bytes directly from `NSPasteboard` (zero decode!).
+    pub fn read_encoded_image() -> Option<(super::ImageFormat, Vec<u8>)> {
+        if let Some(bytes) = read_raw_type(c"public.png") {
+            return Some((super::ImageFormat::Png, bytes));
+        }
+        if let Some(bytes) = read_raw_type(c"public.jpeg") {
+            return Some((super::ImageFormat::Jpeg, bytes));
+        }
+        None
+    }
+
+    /// Write raw PNG or JPEG bytes directly to `NSPasteboard` (zero encode/decode!).
+    pub fn write_encoded_image(format: super::ImageFormat, bytes: &[u8]) -> bool {
+        let uti = match format {
+            super::ImageFormat::Png => c"public.png",
+            super::ImageFormat::Jpeg => c"public.jpeg",
+        };
+        unsafe {
+            let pb = general_pasteboard();
+            if pb.is_null() {
+                return false;
+            }
+            let clear_sel = sel_registerName(c"clearContents".as_ptr());
+            let clear_fn: unsafe extern "C" fn(Id, Sel) -> isize =
+                std::mem::transmute(objc_msgSend as *const ());
+            clear_fn(pb, clear_sel);
+
+            let key = CFStringCreateWithCString(std::ptr::null(), uti.as_ptr(), 0);
+            if key.is_null() {
+                return false;
+            }
+            let cf_data = CFDataCreate(std::ptr::null(), bytes.as_ptr(), bytes.len() as isize);
+            if cf_data.is_null() {
+                CFRelease(key);
+                return false;
+            }
+            let set_sel = sel_registerName(c"setData:forType:".as_ptr());
+            let set_fn: unsafe extern "C" fn(Id, Sel, CFTypeRef, CFStringRef) -> u8 =
+                std::mem::transmute(objc_msgSend as *const ());
+            let ok = set_fn(pb, set_sel, cf_data, key) != 0;
+            CFRelease(cf_data);
+            CFRelease(key);
+            ok
+        }
     }
 }
 
-fn read_clipboard_image(clipboard: &mut Clipboard) -> Option<(u32, u32, Vec<u8>)> {
+#[allow(dead_code)]
+enum LocalImage {
+    Encoded(ImageFormat, Vec<u8>),
+    Raw(u32, u32, Vec<u8>),
+}
+
+fn read_clipboard_image(clipboard: &mut Clipboard) -> Option<LocalImage> {
     #[cfg(target_os = "macos")]
-    if let Some(img) = mac_pasteboard::read_image() {
-        return Some(img);
+    if let Some((fmt, bytes)) = mac_pasteboard::read_encoded_image() {
+        return Some(LocalImage::Encoded(fmt, bytes));
     }
     clipboard
         .get_image()
         .ok()
-        .map(|img| (img.width as u32, img.height as u32, img.bytes.into_owned()))
+        .map(|img| LocalImage::Raw(img.width as u32, img.height as u32, img.bytes.into_owned()))
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h = DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+fn fast_encode_png(w: u32, h: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::ImageEncoder;
+    let mut out = Vec::with_capacity((rgba.len() / 8).max(4096));
+    let enc = PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Sub);
+    enc.write_image(rgba, w, h, image::ExtendedColorType::Rgba8)
+        .ok()?;
+    Some(out)
 }
 
 /// Halve width & height (2× box downsample) until the raw RGBA buffer fits
@@ -223,7 +286,7 @@ fn hash_image(width: u32, height: u32, rgba: &[u8]) -> u64 {
 
 /// Poll the local clipboard and forward genuine changes onto `out`.
 /// Exits automatically when `alive` becomes `false` or `out` disconnects.
-pub(crate) fn watch(out: Sender<BulkMsg>, shared: LastSeen, alive: Arc<AtomicBool>) {
+pub(crate) fn watch(out: SyncSender<BulkMsg>, shared: LastSeen, alive: Arc<AtomicBool>) {
     let mut clipboard = match Clipboard::new() {
         Ok(c) => c,
         Err(e) => {
@@ -244,8 +307,11 @@ pub(crate) fn watch(out: Sender<BulkMsg>, shared: LastSeen, alive: Arc<AtomicBoo
                 st.last_files = Some(files);
             }
         }
-        if let Some((w, h, rgba)) = read_clipboard_image(&mut clipboard) {
-            st.last_image = Some(hash_image(w, h, &rgba));
+        if let Some(img) = read_clipboard_image(&mut clipboard) {
+            st.last_image = Some(match img {
+                LocalImage::Encoded(_, bytes) => hash_bytes(&bytes),
+                LocalImage::Raw(w, h, rgba) => hash_image(w, h, &rgba),
+            });
         }
         if let Ok(text) = clipboard.get_text() {
             if !text.is_empty() {
@@ -325,32 +391,82 @@ pub(crate) fn watch(out: Sender<BulkMsg>, shared: LastSeen, alive: Arc<AtomicBoo
             // 2. Check image next: screenshots and copied web images often carry
             //    both an image and a fallback filename/URL text on the clipboard.
             if outgoing.is_none() {
-                if let Some((w, h, rgba)) = read_clipboard_image(&mut clipboard) {
-                    let fp = hash_image(w, h, &rgba);
-                    let mut st = shared.state.lock().unwrap();
-                    if st.last_image != Some(fp) {
-                        st.last_image = Some(fp);
-                        let (sw, sh, srgba) = fit_image_limit(w, h, rgba);
-                        if srgba.len() <= MAX_IMAGE_RGBA_BYTES {
-                            tracing::info!(
-                                width = sw,
-                                height = sh,
-                                bytes = srgba.len(),
-                                "sending clipboard image"
-                            );
-                            outgoing =
-                                Some(Outgoing::Msg(BulkMsg::Clipboard(ClipboardData::Image {
-                                    width: sw,
-                                    height: sh,
-                                    rgba: srgba,
-                                })));
-                        } else {
-                            tracing::warn!(
-                                width = sw,
-                                height = sh,
-                                bytes = srgba.len(),
-                                "clipboard image exceeds max frame size; skipping"
-                            );
+                if let Some(img) = read_clipboard_image(&mut clipboard) {
+                    match img {
+                        LocalImage::Encoded(format, bytes) => {
+                            let fp = hash_bytes(&bytes);
+                            let mut st = shared.state.lock().unwrap();
+                            if st.last_image != Some(fp) {
+                                st.last_image = Some(fp);
+                                if bytes.len() <= MAX_ENCODED_IMAGE_BYTES {
+                                    tracing::info!(
+                                        ?format,
+                                        bytes = bytes.len(),
+                                        "sending encoded clipboard image (zero-decode)"
+                                    );
+                                    outgoing = Some(Outgoing::Msg(BulkMsg::Clipboard(
+                                        ClipboardData::EncodedImage { format, bytes },
+                                    )));
+                                } else {
+                                    tracing::warn!(
+                                        bytes = bytes.len(),
+                                        "encoded clipboard image exceeds limit; skipping"
+                                    );
+                                }
+                            }
+                        }
+                        LocalImage::Raw(w, h, rgba) => {
+                            let fp = hash_image(w, h, &rgba);
+                            let mut st = shared.state.lock().unwrap();
+                            if st.last_image != Some(fp) {
+                                st.last_image = Some(fp);
+                                // Fast-PNG compress large raw RGBA screenshots
+                                // (10x-40x smaller on the wire).
+                                if rgba.len() > COMPRESS_RGBA_THRESHOLD {
+                                    if let Some(png) = fast_encode_png(w, h, &rgba) {
+                                        if png.len() <= MAX_ENCODED_IMAGE_BYTES {
+                                            tracing::info!(
+                                                width = w,
+                                                height = h,
+                                                raw_bytes = rgba.len(),
+                                                png_bytes = png.len(),
+                                                "sending fast-PNG clipboard image"
+                                            );
+                                            outgoing = Some(Outgoing::Msg(BulkMsg::Clipboard(
+                                                ClipboardData::EncodedImage {
+                                                    format: ImageFormat::Png,
+                                                    bytes: png,
+                                                },
+                                            )));
+                                        }
+                                    }
+                                }
+                                if outgoing.is_none() {
+                                    let (sw, sh, srgba) = fit_image_limit(w, h, rgba);
+                                    if srgba.len() <= MAX_IMAGE_RGBA_BYTES {
+                                        tracing::info!(
+                                            width = sw,
+                                            height = sh,
+                                            bytes = srgba.len(),
+                                            "sending clipboard image"
+                                        );
+                                        outgoing = Some(Outgoing::Msg(BulkMsg::Clipboard(
+                                            ClipboardData::Image {
+                                                width: sw,
+                                                height: sh,
+                                                rgba: srgba,
+                                            },
+                                        )));
+                                    } else {
+                                        tracing::warn!(
+                                            width = sw,
+                                            height = sh,
+                                            bytes = srgba.len(),
+                                            "clipboard image exceeds max frame size; skipping"
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -455,9 +571,14 @@ pub(crate) fn apply(inbox: Receiver<Incoming>, shared: LastSeen) {
                     match clipboard.set_image(img) {
                         Ok(()) => {
                             ok = true;
-                            // Re-hash what the OS actually stored so macOS/Windows
-                            // RGBA re-encoding doesn't look like a new local copy.
-                            if let Some((rw, rh, rrgba)) = read_clipboard_image(&mut clipboard) {
+                            // On non-macOS, re-hash what the OS stored so RGBA
+                            // re-encoding doesn't look like a new local copy.
+                            // (macOS skips this via NSPasteboard changeCount +
+                            // post-apply suppression window.)
+                            #[cfg(not(target_os = "macos"))]
+                            if let Some(LocalImage::Raw(rw, rh, rrgba)) =
+                                read_clipboard_image(&mut clipboard)
+                            {
                                 shared.state.lock().unwrap().last_image =
                                     Some(hash_image(rw, rh, &rrgba));
                             }
@@ -477,6 +598,76 @@ pub(crate) fn apply(inbox: Receiver<Incoming>, shared: LastSeen) {
                             }
                         }
                     }
+                }
+                if !ok {
+                    shared.state.lock().unwrap().suppress_until = None;
+                }
+            }
+            Incoming::Data(ClipboardData::EncodedImage { format, bytes }) => {
+                let fp = hash_bytes(&bytes);
+                {
+                    let mut st = shared.state.lock().unwrap();
+                    st.last_image = Some(fp);
+                    st.suppress_until = Some(Instant::now() + Duration::from_millis(1200));
+                }
+                // On macOS, write the PNG/JPEG bytes directly to NSPasteboard
+                // with zero decoding or re-encoding.
+                #[cfg(target_os = "macos")]
+                {
+                    if mac_pasteboard::write_encoded_image(format, &bytes) {
+                        tracing::info!(
+                            ?format,
+                            bytes = bytes.len(),
+                            "applied remote encoded clipboard image (zero-decode)"
+                        );
+                        continue;
+                    }
+                }
+                let img_fmt = match format {
+                    ImageFormat::Png => image::ImageFormat::Png,
+                    ImageFormat::Jpeg => image::ImageFormat::Jpeg,
+                };
+                let mut ok = false;
+                if let Ok(decoded) = image::load_from_memory_with_format(&bytes, img_fmt) {
+                    let rgba = decoded.into_rgba8();
+                    let (width, height) = rgba.dimensions();
+                    let raw = rgba.into_raw();
+                    for attempt in 0..5 {
+                        let img = ImageData {
+                            width: width as usize,
+                            height: height as usize,
+                            bytes: Cow::Borrowed(&raw),
+                        };
+                        match clipboard.set_image(img) {
+                            Ok(()) => {
+                                ok = true;
+                                #[cfg(not(target_os = "macos"))]
+                                if let Some(LocalImage::Raw(rw, rh, rrgba)) =
+                                    read_clipboard_image(&mut clipboard)
+                                {
+                                    shared.state.lock().unwrap().last_image =
+                                        Some(hash_image(rw, rh, &rrgba));
+                                }
+                                tracing::info!(
+                                    ?format,
+                                    width,
+                                    height,
+                                    bytes = bytes.len(),
+                                    "applied remote encoded clipboard image"
+                                );
+                                break;
+                            }
+                            Err(e) => {
+                                if attempt == 4 {
+                                    tracing::warn!(error = %e, "failed to set clipboard image");
+                                } else {
+                                    std::thread::sleep(Duration::from_millis(40));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    tracing::warn!(?format, "failed to decode remote clipboard image");
                 }
                 if !ok {
                     shared.state.lock().unwrap().suppress_until = None;

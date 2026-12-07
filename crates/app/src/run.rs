@@ -10,7 +10,7 @@
 //!     ChaCha20-Poly1305.
 
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -81,6 +81,33 @@ mod tests {
             (1440, 8)
         );
     }
+
+    #[test]
+    fn coalesces_adjacent_mouse_moves_preserving_event_order() {
+        let mut batch = Vec::new();
+        coalesce_moves(&mut batch, InputEvent::MouseMove { dx: 3, dy: -2 });
+        coalesce_moves(&mut batch, InputEvent::MouseMove { dx: 5, dy: 4 });
+        coalesce_moves(
+            &mut batch,
+            InputEvent::MouseButton {
+                button: sharecursor_protocol::MouseButton::Left,
+                pressed: true,
+            },
+        );
+        coalesce_moves(&mut batch, InputEvent::MouseMove { dx: -1, dy: 2 });
+        coalesce_moves(&mut batch, InputEvent::MouseMove { dx: -4, dy: 1 });
+        assert_eq!(
+            batch,
+            vec![
+                InputEvent::MouseMove { dx: 8, dy: 2 },
+                InputEvent::MouseButton {
+                    button: sharecursor_protocol::MouseButton::Left,
+                    pressed: true,
+                },
+                InputEvent::MouseMove { dx: -5, dy: 3 },
+            ]
+        );
+    }
 }
 
 /// The client enters from the edge opposite the one the server's cursor left by
@@ -130,7 +157,7 @@ struct Shared {
     main_screen: (u32, u32),
     /// Outgoing bulk-channel sender (set once the bulk thread is up) — lets the
     /// pump push a refreshed Hello when the user re-arranges mid-session.
-    hello_tx: Arc<Mutex<Option<mpsc::Sender<BulkMsg>>>>,
+    hello_tx: Arc<Mutex<Option<mpsc::SyncSender<BulkMsg>>>>,
     /// Last observed/written `config.toml` mtime so our own `record_peer_*`
     /// writes never trigger a feedback loop of `reload_arrangement` → `Hello`.
     cfg_mtime: Arc<Mutex<Option<SystemTime>>>,
@@ -383,7 +410,7 @@ fn serve_bulk(
     adopt: bool,
 ) -> anyhow::Result<()> {
     let last = clipboard::shared_last();
-    let (out_tx, out_rx) = mpsc::channel::<BulkMsg>();
+    let (out_tx, out_rx) = mpsc::sync_channel::<BulkMsg>(16);
     let (in_tx, in_rx) = mpsc::channel::<clipboard::Incoming>();
 
     // Send our own screen size first (client → server), before any other frame,
@@ -495,36 +522,173 @@ fn serve_bulk(
     }
 }
 
-/// The SYMMETRIC input pump — identical on both machines. Injects the peer's
-/// forwarded input, forwards ours while our pointer is away, and translates
-/// capture-thread state flips into `PointerEnter` / `PointerEnd` messages.
+/// Coalesce adjacent `MouseMove` events inside a batch into a single relative
+/// delta. This shrinks packet size and dramatically reduces OS injection calls
+/// on 1000Hz-8000Hz mice without losing a single pixel of motion.
+fn coalesce_moves(batch: &mut Vec<InputEvent>, ev: InputEvent) {
+    if let InputEvent::MouseMove { dx, dy } = ev {
+        if let Some(InputEvent::MouseMove {
+            dx: prev_dx,
+            dy: prev_dy,
+        }) = batch.last_mut()
+        {
+            *prev_dx = prev_dx.saturating_add(dx);
+            *prev_dy = prev_dy.saturating_add(dy);
+            return;
+        }
+    }
+    batch.push(ev);
+}
+
+/// The SYMMETRIC input pump — identical on both machines.
+///
+/// Split into two event-driven paths sharing a cloned UDP socket:
+///  * **Receiver thread**: blocks directly on `udp.recv()` (250ms timeout only
+///    to observe disconnects) and injects incoming peer input with zero polling
+///    delay and zero `sleep`.
+///  * **Sender loop**: blocks on `rx.recv_timeout(250ms)` and wakes in
+///    microseconds on captured input or state transitions (`my_away`,
+///    `send_peer_home`), coalescing consecutive `MouseMove` deltas before
+///    sending. Idle CPU wakeups drop from ~667 Hz to ~4 Hz.
 fn run_peer_input(
     udp: &InputChannel,
-    rx: &Receiver<InputEvent>,
+    rx: &Receiver<capture::CaptureMsg>,
     sh: &Shared,
     cfg_name: &str,
-    mut peer: Option<SocketAddr>,
+    initial_peer: Option<SocketAddr>,
 ) -> anyhow::Result<()> {
     let control = &sh.control;
-    let mut injector = crate::emit::Injector::new()?;
+    let session_start = Instant::now();
+    let peer_slot = Arc::new(Mutex::new(initial_peer));
+    let last_udp_rx_ns = Arc::new(AtomicU64::new(0));
+
+    // ---- Dedicated UDP receiver + injector thread (zero polling delay) ----
+    let udp_rx = udp.try_clone()?;
+    udp_rx.set_read_timeout(Some(Duration::from_millis(250)))?;
+    let rx_sh = sh.clone();
+    let rx_peer = peer_slot.clone();
+    let rx_last_ns = last_udp_rx_ns.clone();
+    let recv_thread = std::thread::spawn(move || -> anyhow::Result<()> {
+        let mut injector = crate::emit::Injector::new()?;
+        let mut buf = [0u8; 2048];
+        let control = &rx_sh.control;
+        while control.is_connected() {
+            match udp_rx.recv(&mut buf) {
+                Ok(Some((pkt, from))) => {
+                    rx_last_ns.store(session_start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    {
+                        let mut p = rx_peer.lock().unwrap();
+                        if *p != Some(from) {
+                            tracing::info!(%from, "peer input channel online");
+                            *p = Some(from);
+                        }
+                    }
+                    match pkt.msg {
+                        InputMsg::Ping { nonce, echo_nanos } => {
+                            let _ = udp_rx.send_to(InputMsg::Pong { nonce, echo_nanos }, from);
+                        }
+                        // The peer's physical input drives MY real cursor.
+                        InputMsg::Events(events) => {
+                            for ev in events {
+                                if let Err(e) = injector.apply(ev) {
+                                    tracing::warn!(error = %e, "inject failed");
+                                }
+                            }
+                        }
+                        // The peer's pointer arrives on my screen.
+                        InputMsg::PointerEnter { edge, pos, span } => {
+                            if control.my_away.swap(false, Ordering::Relaxed) {
+                                control.remote_reclaimed.store(true, Ordering::Release);
+                            }
+                            let already_visiting = control.peer_away.swap(true, Ordering::Relaxed);
+                            *control.host_span.lock().unwrap() = Some((edge, span));
+                            if !already_visiting {
+                                control.host_armed.store(false, Ordering::Relaxed);
+                                let (ex, ey) = entry_point_in(rx_sh.bounds, edge, pos);
+                                let _ = injector.move_to(ex, ey);
+                                tracing::info!(?edge, ex, ey, "peer pointer entered my screen");
+                            }
+                        }
+                        InputMsg::Pong { .. } => {}
+                        // An away-state ends.
+                        InputMsg::PointerEnd { pos } => {
+                            if control.my_away.swap(false, Ordering::Relaxed) {
+                                control.remote_reclaimed.store(true, Ordering::Release);
+                                control.arm_cooldown(EDGE_COOLDOWN);
+                                let border = rx_sh.border.lock().unwrap().unwrap_or(Edge::Right);
+                                *control.return_to.lock().unwrap() = pos.map(|p| (border, p));
+                                capture::ensure_cursor_visible();
+                                // macOS re-shows + warps in capture; elsewhere warp here.
+                                #[cfg(not(target_os = "macos"))]
+                                if let Some(p) = pos {
+                                    let (ex, ey) = entry_point_in(rx_sh.bounds, border, p);
+                                    let _ = injector.move_to(ex, ey);
+                                }
+                                tracing::info!("my pointer came home");
+                            } else if control.peer_away.swap(false, Ordering::Relaxed) {
+                                control.arm_cooldown(EDGE_COOLDOWN);
+                                *control.host_span.lock().unwrap() = None;
+                                tracing::info!("peer reclaimed its pointer");
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => {} // 250ms timeout; loop re-checks `connected`
+            }
+        }
+        Ok(())
+    });
+
+    // ---- Event-driven sender loop (blocks on capture channel, zero 1ms poll) ----
     let mut prev_my_away = false;
     let mut away_since: Option<Instant> = None;
     let mut last_away_ping = Instant::now();
-    let mut last_udp_rx = Instant::now();
-    let mut idle_ticks: u32 = 0;
-    let mut cfg_ticks: u32 = 0;
-    let mut buf = [0u8; 2048];
-    loop {
+    let mut last_cfg_check = Instant::now();
+    let mut last_keepalive = Instant::now();
+    let mut batch: Vec<InputEvent> = Vec::with_capacity(32);
+
+    let result: anyhow::Result<()> = loop {
         if !control.is_connected() {
             tracing::info!("peer disconnected; ending input session");
-            return Ok(());
+            break Ok(());
         }
+
+        // Wait for the next captured event or state-change wakeup (instantaneous),
+        // waking periodically (250ms) when idle for timers & disconnect checks.
+        batch.clear();
+        match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(capture::CaptureMsg::Event(ev)) => coalesce_moves(&mut batch, ev),
+            Ok(capture::CaptureMsg::StateChanged) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break Ok(()),
+        }
+        // Drain any additional queued events without blocking and coalesce moves.
+        while let Ok(msg) = rx.try_recv() {
+            if let capture::CaptureMsg::Event(ev) = msg {
+                coalesce_moves(&mut batch, ev);
+            }
+        }
+
+        if !control.is_connected() {
+            tracing::info!("peer disconnected; ending input session");
+            break Ok(());
+        }
+
+        let peer = *peer_slot.lock().unwrap();
+        let now = Instant::now();
+
+        // Sync remote-initiated reclaim without echoing a redundant PointerEnd.
+        if control.remote_reclaimed.swap(false, Ordering::Acquire) {
+            prev_my_away = false;
+            away_since = None;
+        }
+
         // Dead-man's switch: while our pointer is on the peer (`my_away`),
         // actively ping every 500ms; if we hear NO UDP packet from the peer
         // for 3 seconds, automatically reclaim local mouse/keyboard so the
         // user can NEVER stay locked out if the peer stalls or drops UDP.
         if control.my_away.load(Ordering::Relaxed) {
-            let now = Instant::now();
             if let Some(p) = peer {
                 if now.duration_since(last_away_ping) >= Duration::from_millis(500) {
                     last_away_ping = now;
@@ -537,8 +701,11 @@ fn run_peer_input(
                     );
                 }
             }
+            let elapsed_ns = session_start.elapsed().as_nanos() as u64;
+            let last_rx_ns = last_udp_rx_ns.load(Ordering::Relaxed);
+            let since_last_rx = Duration::from_nanos(elapsed_ns.saturating_sub(last_rx_ns));
             if away_since.is_some_and(|t| now.duration_since(t) >= Duration::from_secs(3))
-                && now.duration_since(last_udp_rx) >= Duration::from_secs(3)
+                && since_last_rx >= Duration::from_secs(3)
             {
                 control.my_away.store(false, Ordering::Relaxed);
                 control.arm_cooldown(EDGE_COOLDOWN);
@@ -549,11 +716,11 @@ fn run_peer_input(
                 tracing::warn!("peer UDP unresponsive for 3s; auto-reclaimed local cursor");
             }
         }
-        // "Connect first, arrange after": watch the config; when the settings
-        // window saves, reload the arrangement live + push it to the peer.
-        cfg_ticks += 1;
-        if cfg_ticks > 1500 {
-            cfg_ticks = 0;
+
+        // "Connect first, arrange after": watch the config every 2s; when the
+        // settings window saves, reload the arrangement live + push to peer.
+        if now.duration_since(last_cfg_check) >= Duration::from_secs(2) {
+            last_cfg_check = now;
             let m = current_cfg_mtime();
             let mut last_m = sh.cfg_mtime.lock().unwrap();
             if m != *last_m {
@@ -562,85 +729,23 @@ fn run_peer_input(
                 reload_arrangement(cfg_name, sh);
             }
         }
-        // ---- receive from the peer ----
-        if let Ok(Some((pkt, from))) = udp.recv(&mut buf) {
-            last_udp_rx = Instant::now();
-            if peer != Some(from) {
-                tracing::info!(%from, "peer input channel online");
-                peer = Some(from);
+
+        // Periodic keep-alive + status.toml refresh every 3s.
+        if now.duration_since(last_keepalive) >= Duration::from_secs(3) {
+            last_keepalive = now;
+            if let Some(p) = peer {
+                let _ = udp.send_to(
+                    InputMsg::Ping {
+                        nonce: 0,
+                        echo_nanos: 0,
+                    },
+                    p,
+                );
             }
-            match pkt.msg {
-                InputMsg::Ping { nonce, echo_nanos } => {
-                    let _ = udp.send_to(InputMsg::Pong { nonce, echo_nanos }, from);
-                }
-                // The peer's physical input drives MY real cursor.
-                InputMsg::Events(events) => {
-                    for ev in events {
-                        if let Err(e) = injector.apply(ev) {
-                            tracing::warn!(error = %e, "inject failed");
-                        }
-                    }
-                }
-                // The peer's pointer arrives on my screen.
-                InputMsg::PointerEnter { edge, pos, span } => {
-                    if control.my_away.swap(false, Ordering::Relaxed) {
-                        prev_my_away = false; // crossed paths: mine implicitly came home
-                        away_since = None;
-                    }
-                    let already_visiting = control.peer_away.swap(true, Ordering::Relaxed);
-                    *control.host_span.lock().unwrap() = Some((edge, span));
-                    if !already_visiting {
-                        control.host_armed.store(false, Ordering::Relaxed);
-                        let (ex, ey) = entry_point_in(sh.bounds, edge, pos);
-                        let _ = injector.move_to(ex, ey);
-                        tracing::info!(?edge, ex, ey, "peer pointer entered my screen");
-                    }
-                }
-                InputMsg::Pong { .. } => {}
-                // An away-state ends.
-                InputMsg::PointerEnd { pos } => {
-                    if control.my_away.swap(false, Ordering::Relaxed) {
-                        prev_my_away = false;
-                        away_since = None;
-                        control.arm_cooldown(EDGE_COOLDOWN);
-                        let border = sh.border.lock().unwrap().unwrap_or(Edge::Right);
-                        *control.return_to.lock().unwrap() = pos.map(|p| (border, p));
-                        capture::ensure_cursor_visible();
-                        // macOS re-shows + warps in capture; elsewhere warp here.
-                        #[cfg(not(target_os = "macos"))]
-                        if let Some(p) = pos {
-                            let (ex, ey) = entry_point_in(sh.bounds, border, p);
-                            let _ = injector.move_to(ex, ey);
-                        }
-                        tracing::info!("my pointer came home");
-                    } else if control.peer_away.swap(false, Ordering::Relaxed) {
-                        control.arm_cooldown(EDGE_COOLDOWN);
-                        *control.host_span.lock().unwrap() = None;
-                        tracing::info!("peer reclaimed its pointer");
-                    }
-                }
-            }
-        } else {
-            // Idle keep-alive so the path stays warm and the peer learns our
-            // address (the dialer pings first; NAT/firewall state stays open).
-            idle_ticks += 1;
-            if idle_ticks > 2000 {
-                idle_ticks = 0;
-                if let Some(p) = peer {
-                    let _ = udp.send_to(
-                        InputMsg::Ping {
-                            nonce: 0,
-                            echo_nanos: 0,
-                        },
-                        p,
-                    );
-                }
-                // Refresh status.toml timestamp so Settings knows we're live.
-                let pname = sh.peer_name.lock().unwrap().clone();
-                let pip = sh.peer_ip.lock().unwrap().clone();
-                let pscr = *sh.peer_screen.lock().unwrap();
-                status::publish_connected(pname, pip, (pscr.0 > 0 && pscr.1 > 0).then_some(pscr));
-            }
+            let pname = sh.peer_name.lock().unwrap().clone();
+            let pip = sh.peer_ip.lock().unwrap().clone();
+            let pscr = *sh.peer_screen.lock().unwrap();
+            status::publish_connected(pname, pip, (pscr.0 > 0 && pscr.1 > 0).then_some(pscr));
         }
 
         // ---- capture: the visiting pointer crossed home ----
@@ -715,17 +820,18 @@ fn run_peer_input(
         }
 
         // ---- forward my captured input while my pointer is away ----
-        let mut batch = Vec::new();
-        while let Ok(ev) = rx.try_recv() {
-            batch.push(ev);
-        }
         if !batch.is_empty() {
             if let Some(p) = peer {
-                let _ = udp.send_to(InputMsg::Events(batch), p);
+                let to_send = std::mem::take(&mut batch);
+                let _ = udp.send_to(InputMsg::Events(to_send), p);
             }
-        } else {
-            std::thread::sleep(Duration::from_micros(500));
         }
+    };
+
+    control.set_connected(false);
+    match recv_thread.join() {
+        Ok(Err(e)) => Err(e),
+        _ => result,
     }
 }
 
@@ -807,7 +913,6 @@ pub fn serve(bind: &str) -> anyhow::Result<()> {
 
         // Encrypted UDP input channel for this session.
         let udp = InputChannel::bind(bind_addr, None)?.with_cipher(Arc::new(input_sess));
-        udp.set_read_timeout(Some(Duration::from_millis(1)))?;
         if let Err(e) = run_peer_input(&udp, &rx, &session_sh, &cfg.name, None) {
             tracing::warn!(error = %e, "input session ended; awaiting a new peer");
             if e.to_string().contains("NoPermission") {
@@ -886,7 +991,6 @@ pub fn connect(server: Option<&str>) -> anyhow::Result<()> {
     // our address, then run the same symmetric pump as the listener.
     let channel = InputChannel::bind("0.0.0.0:0".parse().unwrap(), Some(server_addr))?
         .with_cipher(Arc::new(input_sess));
-    channel.set_read_timeout(Some(Duration::from_millis(1)))?;
     channel.send(InputMsg::Ping {
         nonce: 0,
         echo_nanos: 0,

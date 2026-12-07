@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 
@@ -14,8 +14,9 @@ use sharecursor_protocol::BulkMsg;
 
 use crate::bulk::BulkConn;
 
-/// Chunk size on the wire. 64 KiB balances syscall overhead against latency.
-const CHUNK: usize = 64 * 1024;
+/// Chunk size on the wire. 256 KiB maximizes LAN throughput while keeping
+/// bounded channel memory tiny.
+const CHUNK: usize = 256 * 1024;
 
 /// Connect to a listening peer's bulk port and stream `path` to it.
 pub fn send_file(addr: SocketAddr, path: &Path) -> anyhow::Result<()> {
@@ -54,11 +55,11 @@ pub fn send_file(addr: SocketAddr, path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Stream `path` into an already-open bulk-channel sender (`FileBegin` →
-/// 64 KiB `FileChunk`s → `FileEnd`). Used by clipboard file sync over the
-/// encrypted peer session.
+/// Stream `path` into an already-open bounded bulk-channel sender (`FileBegin`
+/// → 256 KiB `FileChunk`s → `FileEnd`). Bounded channel provides backpressure
+/// so large files never spike RAM.
 #[allow(dead_code)]
-pub fn stream_file(path: &Path, out: &std::sync::mpsc::Sender<BulkMsg>) -> anyhow::Result<()> {
+pub fn stream_file(path: &Path, out: &std::sync::mpsc::SyncSender<BulkMsg>) -> anyhow::Result<()> {
     let meta = fs::metadata(path)?;
     if !meta.is_file() {
         anyhow::bail!("not a regular file: {}", path.display());
@@ -103,7 +104,7 @@ pub fn stream_file(path: &Path, out: &std::sync::mpsc::Sender<BulkMsg>) -> anyho
 /// and by tests.
 pub struct FileReceiver {
     dir: PathBuf,
-    open: HashMap<u64, (File, PathBuf)>,
+    open: HashMap<u64, (BufWriter<File>, PathBuf, u64)>,
 }
 
 impl FileReceiver {
@@ -136,19 +137,25 @@ impl FileReceiver {
                 let file = File::create(&dest)?;
                 file.set_len(*size)?;
                 tracing::info!(name = %name, size, path = %dest.display(), "receiving file");
-                self.open.insert(*id, (file, dest));
+                let writer = BufWriter::with_capacity(512 * 1024, file);
+                self.open.insert(*id, (writer, dest, 0));
                 Ok(None)
             }
             BulkMsg::FileChunk { id, offset, data } => {
-                if let Some((file, _)) = self.open.get_mut(id) {
-                    file.seek(SeekFrom::Start(*offset))?;
-                    file.write_all(data)?;
+                if let Some((writer, _, cursor)) = self.open.get_mut(id) {
+                    if *cursor != *offset {
+                        writer.seek(SeekFrom::Start(*offset))?;
+                        *cursor = *offset;
+                    }
+                    writer.write_all(data)?;
+                    *cursor += data.len() as u64;
                 }
                 Ok(None)
             }
             BulkMsg::FileEnd { id } => {
-                if let Some((file, dest)) = self.open.remove(id) {
-                    file.sync_all()?;
+                if let Some((mut writer, dest, _)) = self.open.remove(id) {
+                    writer.flush()?;
+                    writer.get_ref().sync_all()?;
                     tracing::info!(path = %dest.display(), "file complete");
                     return Ok(Some(dest));
                 }

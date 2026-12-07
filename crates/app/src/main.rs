@@ -54,6 +54,15 @@ enum Command {
         /// Measure with full X25519 + ChaCha20-Poly1305 encryption enabled.
         #[arg(long)]
         encrypted: bool,
+        /// Run the full benchmark suite (UDP RTT, event-driven vs polling pump,
+        /// zero-alloc crypto framing, 4K clipboard image, bulk file transfer,
+        /// and degraded-network simulation).
+        #[arg(long)]
+        all: bool,
+        /// Run only the degraded-network simulation suite (high latency,
+        /// Wi-Fi jitter, packet loss, reordering, and concurrent bulk load).
+        #[arg(long)]
+        netem: bool,
     },
     /// Run as the server (the machine whose keyboard & mouse are shared).
     Serve {
@@ -213,7 +222,20 @@ fn main() -> anyhow::Result<()> {
     };
 
     match command {
-        Command::Bench { count, encrypted } => bench::run(count, encrypted),
+        Command::Bench {
+            count,
+            encrypted,
+            all,
+            netem,
+        } => {
+            if all {
+                bench::run_all(count)
+            } else if netem {
+                bench::run_netem()
+            } else {
+                bench::run(count, encrypted)
+            }
+        }
         #[cfg(feature = "native")]
         Command::Serve { bind } => run::serve(&bind),
         #[cfg(feature = "native")]

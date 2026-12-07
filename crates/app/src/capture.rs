@@ -507,7 +507,7 @@ mod mac_grab {
 
         if let Some(et) = event_type {
             let ev = Event {
-                time: SystemTime::now(),
+                time: SystemTime::UNIX_EPOCH,
                 name: None,
                 event_type: et,
             };
@@ -565,9 +565,18 @@ pub fn ensure_cursor_visible() {
     mac_cursor::show_cursor();
 }
 
+/// Message sent from the capture thread to the event-driven UDP sender thread.
+pub enum CaptureMsg {
+    /// A captured input event to forward to the peer.
+    Event(InputEvent),
+    /// Control state changed (edge crossing, hotkey toggle, panic escape) —
+    /// wake the sender thread immediately without waiting for a timeout.
+    StateChanged,
+}
+
 /// Active peer session currently attached to the process-wide capture thread.
 pub struct CaptureSession {
-    pub tx: Sender<InputEvent>,
+    pub tx: Sender<CaptureMsg>,
     pub control: Arc<Control>,
     pub arrangement: Arc<Mutex<(EdgeConfig, i32)>>,
     /// Main display size (used for macOS warp-to-centre parking so the hidden
@@ -643,16 +652,17 @@ pub fn attach(session: CaptureSession) -> CaptureGuard {
 
 /// Start the single process-wide `rdev::grab` loop. Blocks until it errors.
 fn run_singleton() -> anyhow::Result<()> {
-    // grab's callback is `Fn` (not `FnMut`) so mutable state lives behind locks.
+    // grab's callback is `Fn` (not `FnMut`) and always runs on this single
+    // thread, so `Cell` gives zero-lock mutable state on the mouse hot path.
     // (macOS reads raw HID deltas instead of diffing absolute positions.)
     #[cfg(not(target_os = "macos"))]
-    let last_pos: Mutex<Option<(f64, f64)>> = Mutex::new(None);
+    let last_pos: std::cell::Cell<Option<(f64, f64)>> = std::cell::Cell::new(None);
     #[cfg(target_os = "macos")]
     let was_active = AtomicBool::new(false);
     // Sub-point remainder carried between mouse events while the cursor is
     // frozen, so slow motion isn't lost to integer rounding.
     #[cfg(target_os = "macos")]
-    let delta_frac: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
+    let delta_frac: std::cell::Cell<(f64, f64)> = std::cell::Cell::new((0.0, 0.0));
     #[cfg(target_os = "macos")]
     {
         mac_cursor::zero_suppression();
@@ -669,23 +679,26 @@ fn run_singleton() -> anyhow::Result<()> {
     let combo_done = AtomicBool::new(false);
     let esc_taps: Mutex<Vec<std::time::Instant>> = Mutex::new(Vec::new());
 
-    let toggle = move |control: &Control| {
+    let toggle = move |control: &Control, tx: &Sender<CaptureMsg>| {
         if control.my_away.load(Ordering::Relaxed) {
             // Reclaim my pointer (the pump tells the peer with PointerEnd None).
             control.my_away.store(false, Ordering::Relaxed);
             control.arm_cooldown(EDGE_COOLDOWN);
             *control.return_to.lock().unwrap() = None;
+            let _ = tx.send(CaptureMsg::StateChanged);
             tracing::info!("pointer reclaimed (hotkey)");
         } else if control.peer_away.load(Ordering::Relaxed) {
             // Send the visiting pointer home (centre-ish).
             control.peer_away.store(false, Ordering::Relaxed);
             control.arm_cooldown(EDGE_COOLDOWN);
             *control.send_peer_home.lock().unwrap() = Some(i32::MAX); // MAX = centre
+            let _ = tx.send(CaptureMsg::StateChanged);
             tracing::info!("visiting pointer sent home (hotkey)");
         } else if control.is_connected() {
             // Push my pointer to the peer (no edge → enter at their centre).
             *control.entry.lock().unwrap() = None;
             control.my_away.store(true, Ordering::Relaxed);
+            let _ = tx.send(CaptureMsg::StateChanged);
             tracing::info!("pointer pushed to peer (hotkey)");
         } else {
             tracing::debug!("ignoring toggle hotkey while no peer is connected");
@@ -699,7 +712,7 @@ fn run_singleton() -> anyhow::Result<()> {
             #[cfg(target_os = "macos")]
             if was_active.swap(false, Ordering::Relaxed) {
                 mac_cursor::show_cursor();
-                *delta_frac.lock().unwrap() = (0.0, 0.0);
+                delta_frac.set((0.0, 0.0));
             }
             return Some(event);
         };
@@ -711,7 +724,7 @@ fn run_singleton() -> anyhow::Result<()> {
             #[cfg(target_os = "macos")]
             if was_active.swap(false, Ordering::Relaxed) {
                 mac_cursor::show_cursor();
-                *delta_frac.lock().unwrap() = (0.0, 0.0);
+                delta_frac.set((0.0, 0.0));
             }
             return Some(event);
         }
@@ -742,7 +755,7 @@ fn run_singleton() -> anyhow::Result<()> {
             && rshift.load(Ordering::Relaxed)
             && !combo_done.swap(true, Ordering::Relaxed)
         {
-            toggle(control);
+            toggle(control, &session.tx);
         }
 
         // Triple-tap Escape within 800ms unconditionally reclaims local control.
@@ -755,6 +768,7 @@ fn run_singleton() -> anyhow::Result<()> {
                 taps.clear();
                 control.arm_cooldown(EDGE_COOLDOWN);
                 *control.return_to.lock().unwrap() = None;
+                let _ = session.tx.send(CaptureMsg::StateChanged);
                 ensure_cursor_visible();
                 tracing::warn!("pointer force-reclaimed (triple Escape)");
                 return Some(event);
@@ -764,7 +778,7 @@ fn run_singleton() -> anyhow::Result<()> {
         // F12 also toggles (works well on Windows where it's a real F-key).
         if let EventType::KeyPress(k) = event.event_type {
             if k == TOGGLE_KEY {
-                toggle(control);
+                toggle(control, &session.tx);
                 return None;
             }
         }
@@ -811,6 +825,7 @@ fn run_singleton() -> anyhow::Result<()> {
                             control.peer_away.store(false, Ordering::Relaxed);
                             control.arm_cooldown(EDGE_COOLDOWN);
                             *control.send_peer_home.lock().unwrap() = Some(perp);
+                            let _ = session.tx.send(CaptureMsg::StateChanged);
                             tracing::info!(?edge, perp, "visiting pointer crossed home");
                         }
                     } else if !control.in_cooldown() {
@@ -823,6 +838,7 @@ fn run_singleton() -> anyhow::Result<()> {
                         if crate::edge::crossing_allowed(bounds.size(), peer, edge, perp, offset) {
                             *control.entry.lock().unwrap() = Some((edge, perp));
                             control.my_away.store(true, Ordering::Relaxed);
+                            let _ = session.tx.send(CaptureMsg::StateChanged);
                             tracing::info!(?edge, perp, "my pointer crossed to the peer");
                         }
                     }
@@ -839,10 +855,10 @@ fn run_singleton() -> anyhow::Result<()> {
         {
             let was = was_active.swap(is_active, Ordering::Relaxed);
             if is_active && !was {
-                *delta_frac.lock().unwrap() = (0.0, 0.0);
+                delta_frac.set((0.0, 0.0));
                 mac_cursor::hide_cursor_at(cx, cy);
             } else if !is_active && was {
-                *delta_frac.lock().unwrap() = (0.0, 0.0);
+                delta_frac.set((0.0, 0.0));
                 // Re-place our cursor where the client crossed back, so it
                 // returns at the matching spot (not the centre), then reconnect
                 // it to the mouse.
@@ -873,26 +889,26 @@ fn run_singleton() -> anyhow::Result<()> {
                             Some((dx, dy)) => {
                                 // Carry the sub-point remainder between events so
                                 // slow trackpad motion isn't lost to rounding.
-                                let mut frac = delta_frac.lock().unwrap();
                                 if !dx.is_finite() || !dy.is_finite() {
-                                    *frac = (0.0, 0.0);
+                                    delta_frac.set((0.0, 0.0));
                                     None
                                 } else {
-                                    frac.0 += dx;
-                                    frac.1 += dy;
-                                    let ix = frac.0.round() as i32;
-                                    let iy = frac.1.round() as i32;
+                                    let (mut fx, mut fy) = delta_frac.get();
+                                    fx += dx;
+                                    fy += dy;
+                                    let ix = fx.round() as i32;
+                                    let iy = fy.round() as i32;
                                     let spike = (ix as f64).abs() > cx - 10.0
                                         || (iy as f64).abs() > cy - 10.0;
                                     if spike {
                                         // Absurd jump from a stalled tap: drop it.
-                                        *frac = (0.0, 0.0);
+                                        delta_frac.set((0.0, 0.0));
                                         None
                                     } else if ix != 0 || iy != 0 {
-                                        frac.0 -= ix as f64;
-                                        frac.1 -= iy as f64;
+                                        delta_frac.set((fx - ix as f64, fy - iy as f64));
                                         Some(InputEvent::MouseMove { dx: ix, dy: iy })
                                     } else {
+                                        delta_frac.set((fx, fy));
                                         None
                                     }
                                 }
@@ -906,13 +922,11 @@ fn run_singleton() -> anyhow::Result<()> {
                 };
                 #[cfg(not(target_os = "macos"))]
                 let ev = {
-                    let mut lp = last_pos.lock().unwrap();
-                    let e = (*lp).map(|(px, py)| InputEvent::MouseMove {
+                    let prev = last_pos.replace(Some((x, y)));
+                    prev.map(|(px, py)| InputEvent::MouseMove {
                         dx: (x - px).round() as i32,
                         dy: (y - py).round() as i32,
-                    });
-                    *lp = Some((x, y));
-                    e
+                    })
                 };
                 ev
             }
@@ -940,7 +954,7 @@ fn run_singleton() -> anyhow::Result<()> {
 
         if is_active {
             if let Some(ev) = mapped {
-                let _ = session.tx.send(ev);
+                let _ = session.tx.send(CaptureMsg::Event(ev));
             }
             // While our pointer is away the local cursor is parked, hidden and
             // decoupled from the mouse, so NOTHING — including mouse-move — may
