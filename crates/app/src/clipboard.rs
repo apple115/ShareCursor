@@ -149,8 +149,11 @@ mod mac_pasteboard {
         None
     }
 
-    /// Write raw PNG or JPEG bytes directly to `NSPasteboard` (zero encode/decode!).
-    pub fn write_encoded_image(format: super::ImageFormat, bytes: &[u8]) -> bool {
+    /// Write raw PNG or JPEG bytes to `NSPasteboard`.
+    /// Also attaches `public.png` alongside `arboard`'s `public.tiff` when
+    /// `add_encoded_image` is called, so apps expecting either PNG or TIFF
+    /// paste cleanly.
+    pub fn add_encoded_image(format: super::ImageFormat, bytes: &[u8]) -> bool {
         let uti = match format {
             super::ImageFormat::Png => c"public.png",
             super::ImageFormat::Jpeg => c"public.jpeg",
@@ -160,11 +163,6 @@ mod mac_pasteboard {
             if pb.is_null() {
                 return false;
             }
-            let clear_sel = sel_registerName(c"clearContents".as_ptr());
-            let clear_fn: unsafe extern "C" fn(Id, Sel) -> isize =
-                std::mem::transmute(objc_msgSend as *const ());
-            clear_fn(pb, clear_sel);
-
             let key = CFStringCreateWithCString(std::ptr::null(), uti.as_ptr(), 0);
             if key.is_null() {
                 return false;
@@ -185,6 +183,94 @@ mod mac_pasteboard {
     }
 }
 
+/// Windows clipboard helpers:
+///  * `sequence_number()` uses `GetClipboardSequenceNumber()` so we never call
+///    `OpenClipboard` while idle (avoiding clipboard lock contention with
+///    screenshot tools like Snipping Tool, Snipaste, WeChat, PixPin).
+///  * `read_encoded_image()` reads registered `"PNG"` / `"image/png"` /
+///    `"JFIF"` formats directly as compressed bytes — catching screenshot tools
+///    whose clipboard format `arboard` (`CF_DIB`/`CF_DIBV5`) cannot decode.
+#[cfg(target_os = "windows")]
+mod win_clipboard {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::HGLOBAL;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
+        OpenClipboard, RegisterClipboardFormatW,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+    fn reg_format(name: &str) -> u32 {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe { RegisterClipboardFormatW(wide.as_ptr()) }
+    }
+
+    pub fn sequence_number() -> u32 {
+        unsafe { GetClipboardSequenceNumber() }
+    }
+
+    fn read_registered(fmt: u32) -> Option<Vec<u8>> {
+        if fmt == 0 {
+            return None;
+        }
+        unsafe {
+            if IsClipboardFormatAvailable(fmt) == 0 {
+                return None;
+            }
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return None;
+            }
+            let result = (|| {
+                let handle = GetClipboardData(fmt);
+                if handle.is_null() {
+                    return None;
+                }
+                let hglobal = handle as HGLOBAL;
+                let size = GlobalSize(hglobal);
+                if size == 0 {
+                    return None;
+                }
+                let ptr = GlobalLock(hglobal) as *const u8;
+                if ptr.is_null() {
+                    return None;
+                }
+                let bytes = std::slice::from_raw_parts(ptr, size).to_vec();
+                GlobalUnlock(hglobal);
+                Some(bytes)
+            })();
+            CloseClipboard();
+            result
+        }
+    }
+
+    /// Read raw PNG or JPEG bytes directly from the Windows clipboard if a
+    /// screenshot tool / browser placed a registered encoded format on it.
+    pub fn read_encoded_image() -> Option<(super::ImageFormat, Vec<u8>)> {
+        static FMT_PNG: OnceLock<u32> = OnceLock::new();
+        static FMT_MIME_PNG: OnceLock<u32> = OnceLock::new();
+        static FMT_JFIF: OnceLock<u32> = OnceLock::new();
+        static FMT_MIME_JPEG: OnceLock<u32> = OnceLock::new();
+
+        let png = *FMT_PNG.get_or_init(|| reg_format("PNG"));
+        if let Some(bytes) = read_registered(png) {
+            return Some((super::ImageFormat::Png, bytes));
+        }
+        let mime_png = *FMT_MIME_PNG.get_or_init(|| reg_format("image/png"));
+        if let Some(bytes) = read_registered(mime_png) {
+            return Some((super::ImageFormat::Png, bytes));
+        }
+        let jfif = *FMT_JFIF.get_or_init(|| reg_format("JFIF"));
+        if let Some(bytes) = read_registered(jfif) {
+            return Some((super::ImageFormat::Jpeg, bytes));
+        }
+        let mime_jpeg = *FMT_MIME_JPEG.get_or_init(|| reg_format("image/jpeg"));
+        if let Some(bytes) = read_registered(mime_jpeg) {
+            return Some((super::ImageFormat::Jpeg, bytes));
+        }
+        None
+    }
+}
+
 #[allow(dead_code)]
 enum LocalImage {
     Encoded(ImageFormat, Vec<u8>),
@@ -194,6 +280,10 @@ enum LocalImage {
 fn read_clipboard_image(clipboard: &mut Clipboard) -> Option<LocalImage> {
     #[cfg(target_os = "macos")]
     if let Some((fmt, bytes)) = mac_pasteboard::read_encoded_image() {
+        return Some(LocalImage::Encoded(fmt, bytes));
+    }
+    #[cfg(target_os = "windows")]
+    if let Some((fmt, bytes)) = win_clipboard::read_encoded_image() {
         return Some(LocalImage::Encoded(fmt, bytes));
     }
     clipboard
@@ -299,6 +389,8 @@ pub(crate) fn watch(out: SyncSender<BulkMsg>, shared: LastSeen, alive: Arc<Atomi
     // clipboard data on connect.
     #[cfg(target_os = "macos")]
     let mut last_change_count = mac_pasteboard::change_count();
+    #[cfg(target_os = "windows")]
+    let mut last_seq_num = win_clipboard::sequence_number();
     {
         let _io = shared.io_lock.lock().unwrap();
         let mut st = shared.state.lock().unwrap();
@@ -338,6 +430,10 @@ pub(crate) fn watch(out: SyncSender<BulkMsg>, shared: LastSeen, alive: Arc<Atomi
             {
                 last_change_count = mac_pasteboard::change_count();
             }
+            #[cfg(target_os = "windows")]
+            {
+                last_seq_num = win_clipboard::sequence_number();
+            }
             continue;
         }
 
@@ -350,6 +446,17 @@ pub(crate) fn watch(out: SyncSender<BulkMsg>, shared: LastSeen, alive: Arc<Atomi
                 continue;
             }
             last_change_count = cur;
+        }
+
+        // On Windows, skip OpenClipboard entirely when GetClipboardSequenceNumber
+        // hasn't moved — avoids contending with screenshot tools on the clipboard.
+        #[cfg(target_os = "windows")]
+        {
+            let cur = win_clipboard::sequence_number();
+            if cur == last_seq_num {
+                continue;
+            }
+            last_seq_num = cur;
         }
 
         enum Outgoing {
@@ -610,19 +717,6 @@ pub(crate) fn apply(inbox: Receiver<Incoming>, shared: LastSeen) {
                     st.last_image = Some(fp);
                     st.suppress_until = Some(Instant::now() + Duration::from_millis(1200));
                 }
-                // On macOS, write the PNG/JPEG bytes directly to NSPasteboard
-                // with zero decoding or re-encoding.
-                #[cfg(target_os = "macos")]
-                {
-                    if mac_pasteboard::write_encoded_image(format, &bytes) {
-                        tracing::info!(
-                            ?format,
-                            bytes = bytes.len(),
-                            "applied remote encoded clipboard image (zero-decode)"
-                        );
-                        continue;
-                    }
-                }
                 let img_fmt = match format {
                     ImageFormat::Png => image::ImageFormat::Png,
                     ImageFormat::Jpeg => image::ImageFormat::Jpeg,
@@ -641,6 +735,13 @@ pub(crate) fn apply(inbox: Receiver<Incoming>, shared: LastSeen) {
                         match clipboard.set_image(img) {
                             Ok(()) => {
                                 ok = true;
+                                // On macOS, also attach the original PNG/JPEG bytes
+                                // alongside arboard's TIFF so apps expecting either
+                                // `public.png` or `public.tiff` paste seamlessly.
+                                #[cfg(target_os = "macos")]
+                                {
+                                    mac_pasteboard::add_encoded_image(format, &bytes);
+                                }
                                 #[cfg(not(target_os = "macos"))]
                                 if let Some(LocalImage::Raw(rw, rh, rrgba)) =
                                     read_clipboard_image(&mut clipboard)
