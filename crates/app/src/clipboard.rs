@@ -193,10 +193,12 @@ mod mac_pasteboard {
 #[cfg(target_os = "windows")]
 mod win_clipboard {
     use std::sync::OnceLock;
+    use std::time::Duration;
     use windows_sys::Win32::Foundation::HGLOBAL;
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
-        OpenClipboard, RegisterClipboardFormatW,
+        CloseClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardFormatNameW,
+        GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+        RegisterClipboardFormatW,
     };
     use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
@@ -209,6 +211,20 @@ mod win_clipboard {
         unsafe { GetClipboardSequenceNumber() }
     }
 
+    /// Retry `OpenClipboard` briefly in case a screenshot tool still holds the
+    /// clipboard lock right after incrementing the sequence number.
+    fn open_with_retry() -> bool {
+        for attempt in 0..6 {
+            if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+                return true;
+            }
+            if attempt < 5 {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+        false
+    }
+
     fn read_registered(fmt: u32) -> Option<Vec<u8>> {
         if fmt == 0 {
             return None;
@@ -217,7 +233,7 @@ mod win_clipboard {
             if IsClipboardFormatAvailable(fmt) == 0 {
                 return None;
             }
-            if OpenClipboard(std::ptr::null_mut()) == 0 {
+            if !open_with_retry() {
                 return None;
             }
             let result = (|| {
@@ -268,6 +284,33 @@ mod win_clipboard {
             return Some((super::ImageFormat::Jpeg, bytes));
         }
         None
+    }
+
+    /// Enumerate clipboard format IDs/names for diagnostics when a clipboard
+    /// change produced no readable payload. Returns `None` if `OpenClipboard`
+    /// itself failed (meaning another app still holds the lock).
+    pub fn list_formats() -> Option<Vec<String>> {
+        if !open_with_retry() {
+            return None;
+        }
+        let mut out = Vec::new();
+        unsafe {
+            let mut fmt = EnumClipboardFormats(0);
+            while fmt != 0 && out.len() < 16 {
+                let mut name_buf = [0u16; 64];
+                let len =
+                    GetClipboardFormatNameW(fmt, name_buf.as_mut_ptr(), name_buf.len() as i32);
+                if len > 0 {
+                    let s = String::from_utf16_lossy(&name_buf[..len as usize]);
+                    out.push(format!("{fmt}:{s}"));
+                } else {
+                    out.push(format!("{fmt}"));
+                }
+                fmt = EnumClipboardFormats(fmt);
+            }
+            CloseClipboard();
+        }
+        Some(out)
     }
 }
 
@@ -450,14 +493,17 @@ pub(crate) fn watch(out: SyncSender<BulkMsg>, shared: LastSeen, alive: Arc<Atomi
 
         // On Windows, skip OpenClipboard entirely when GetClipboardSequenceNumber
         // hasn't moved — avoids contending with screenshot tools on the clipboard.
+        // Note: do NOT advance `last_seq_num` until after reading succeeds; if a
+        // screenshot tool called EmptyClipboard and is still writing data, we
+        // must retry on the next tick instead of skipping it forever.
         #[cfg(target_os = "windows")]
-        {
+        let win_seq_now = {
             let cur = win_clipboard::sequence_number();
             if cur == last_seq_num {
                 continue;
             }
-            last_seq_num = cur;
-        }
+            cur
+        };
 
         enum Outgoing {
             Msg(BulkMsg),
@@ -490,6 +536,10 @@ pub(crate) fn watch(out: SyncSender<BulkMsg>, shared: LastSeen, alive: Arc<Atomi
                     } else {
                         // Same file list still on clipboard; don't fall through
                         // to its fallback filename text.
+                        #[cfg(target_os = "windows")]
+                        {
+                            last_seq_num = win_seq_now;
+                        }
                         continue;
                     }
                 }
@@ -598,11 +648,19 @@ pub(crate) fn watch(out: SyncSender<BulkMsg>, shared: LastSeen, alive: Arc<Atomi
 
         match item_to_send {
             Some(Outgoing::Msg(msg)) => {
+                #[cfg(target_os = "windows")]
+                {
+                    last_seq_num = win_seq_now;
+                }
                 if out.send(msg).is_err() {
                     break;
                 }
             }
             Some(Outgoing::Files(paths)) => {
+                #[cfg(target_os = "windows")]
+                {
+                    last_seq_num = win_seq_now;
+                }
                 for p in paths {
                     if let Err(e) = crate::filexfer::stream_file(&p, &out) {
                         tracing::warn!(path = %p.display(), error = %e, "failed to send clipboard file");
@@ -612,7 +670,23 @@ pub(crate) fn watch(out: SyncSender<BulkMsg>, shared: LastSeen, alive: Arc<Atomi
                     }
                 }
             }
-            None => {}
+            None => {
+                #[cfg(target_os = "windows")]
+                {
+                    // Only mark this sequence number handled if we can actually
+                    // open the clipboard and see its formats; if OpenClipboard
+                    // failed (screenshot tool still holds the lock), retry next tick.
+                    if let Some(formats) = win_clipboard::list_formats() {
+                        if !formats.is_empty() {
+                            tracing::info!(
+                                ?formats,
+                                "windows clipboard changed; no new payload sent"
+                            );
+                            last_seq_num = win_seq_now;
+                        }
+                    }
+                }
+            }
         }
     }
 }
